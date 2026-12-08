@@ -109,3 +109,17 @@ test("evaluates OOM, high memory, orphan agy, zombie, CLOSE_WAIT, and tmp leak a
   assert.ok(codes.has("tmp_agy_leak"));
   assert.ok(codes.has("cpu_throttle"));
 });
+
+test("recognizes magpie-bun hosting the monitor itself as bun-host with runsMonitor=true", () => {
+  const procs = [
+    { pid: 1, ppid: 0, comm: "magpie", state: "S", threads: 20, rssBytes: 150 * MiB, cpuPct: 0, uptimeSec: 28000, startTicks: 100, cmdline: "/magpie web --addr 0.0.0.0:3430 --no-open --gateway", args: ["/magpie", "web"] },
+    { pid: 91489, ppid: 1, comm: "magpie-bun", state: "R", threads: 13, rssBytes: 78 * MiB, cpuPct: 0.2, uptimeSec: 117, startTicks: 9000, cmdline: "/config/magpie/runtimes/bun/1.4.5/magpie-bun run --preload ...", args: ["/config/magpie/runtimes/bun/1.4.5/magpie-bun", "run"] },
+  ];
+  const res = analyzeProcesses(procs, { selfPid: 91489 });
+  assert.equal(res.core.bunHosts.length, 1);
+  assert.equal(res.core.bunHosts[0].pid, 91489);
+  assert.equal(res.core.bunHosts[0].runsMonitor, true);
+  assert.equal(res.core.monitor, null);
+  assert.equal(res.memorySplit.bunBytes, 78 * MiB);
+  assert.equal(res.memorySplit.otherBytes, 0);
+});

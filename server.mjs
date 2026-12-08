@@ -66,11 +66,13 @@ export class TelemetryCollector {
     this.prevCgroupThrottle = null;
     this.prevNet = null;
     this.prevProcTicks = new Map(); // pid:startTicks -> cpuTicks
+    this.procDetailCache = new Map(); // pid:startTicks -> { at, pssBytes, fdCount, ... }
 
     // Bounded in-memory ring buffer (< 1MB total)
     this.history = [];
     this.lastSnapshot = null;
     this.lastFullAtMs = 0;
+    this._inFlightSample = null;
   }
 
   diskTargets() {
@@ -116,9 +118,12 @@ export class TelemetryCollector {
       clkTck: 100,
       pageSize: 4096,
       nowSec: nowMs / 1000,
+      nowMs,
       bootTimeSec: stat?.btime || 0,
       detailed,
       maxDetailPids: 72,
+      detailCache: this.procDetailCache,
+      detailCacheTtlMs: 2500,
     });
 
     const elapsedSec = this.prevAtMs > 0 ? Math.max(0.2, (nowMs - this.prevAtMs) / 1000) : 0;
@@ -215,6 +220,15 @@ export class TelemetryCollector {
   }
 
   async sample({ detailed = true, recordHistory = true, includeGateway = true } = {}) {
+    if (this._inFlightSample) return this._inFlightSample;
+    const run = this._runSample({ detailed, recordHistory, includeGateway }).finally(() => {
+      if (this._inFlightSample === run) this._inFlightSample = null;
+    });
+    this._inFlightSample = run;
+    return run;
+  }
+
+  async _runSample({ detailed = true, recordHistory = true, includeGateway = true } = {}) {
     const nowMs = Date.now();
     const t0 = performance.now();
 
@@ -327,12 +341,116 @@ export class TelemetryCollector {
 export function createMonitorApp(opts = {}) {
   const pageKey = opts.pageKey !== undefined ? String(opts.pageKey) : process.env.PAGE_KEY || randomBytes(24).toString("hex");
   const collector = opts.collector || new TelemetryCollector(opts);
+  const minStreamIntervalMs = clamp(opts.minStreamIntervalMs ?? 1000, 50, 5000);
+  const maxStreamClients = clamp(opts.maxStreamClients ?? 16, 1, 64);
   const allowedHosts = (process.env.ALLOWED_HOSTS || "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
   let boundPort = 0;
+
+  // Shared real-time SSE hub: single sampler regardless of how many browser tabs watch,
+  // and immediately stops high-frequency sampling when the last viewer disconnects.
+  const streamClients = new Set();
+  let hubTimer = null;
+  let hubIntervalMs = 0;
+  let hubSampling = false;
+
+  const removeStreamClient = (client) => {
+    if (client.closed) return;
+    client.closed = true;
+    streamClients.delete(client);
+    rescheduleStreamHub();
+  };
+
+  const broadcastTick = async () => {
+    if (streamClients.size === 0 || hubSampling) return;
+    hubSampling = true;
+    try {
+      const now = Date.now();
+      const due = [];
+      for (const c of streamClients) {
+        if (c.closed || c.res.writableEnded || c.res.destroyed) {
+          removeStreamClient(c);
+          continue;
+        }
+        const jitter = Math.min(150, c.intervalMs * 0.25);
+        if (now - c.lastSentAt >= c.intervalMs - jitter) {
+          due.push(c);
+        } else if (now - c.lastWriteAt >= 15_000) {
+          try {
+            c.res.write(": ping\n\n");
+            c.lastWriteAt = now;
+          } catch {
+            removeStreamClient(c);
+          }
+        }
+      }
+      if (due.length === 0) return;
+
+      const snap = await collector.sample({ detailed: true, recordHistory: true, includeGateway: true });
+      const point = collector.history[collector.history.length - 1] || null;
+      const frame = `event: tick\ndata: ${JSON.stringify({ snapshot: snap, point })}\n\n`;
+      const sentAt = Date.now();
+
+      for (const c of due) {
+        if (c.closed || c.res.writableEnded || c.res.destroyed) {
+          removeStreamClient(c);
+          continue;
+        }
+        // Backpressure protection: skip slow consumers instead of buffering unbounded RAM
+        if (c.res.writableNeedDrain) continue;
+        try {
+          c.res.write(frame);
+          c.lastSentAt = sentAt;
+          c.lastWriteAt = sentAt;
+        } catch {
+          removeStreamClient(c);
+        }
+      }
+    } catch {
+      // Transient collector failure; next scheduled tick will recover
+    } finally {
+      hubSampling = false;
+    }
+  };
+
+  const rescheduleStreamHub = () => {
+    if (streamClients.size === 0) {
+      if (hubTimer) clearInterval(hubTimer);
+      hubTimer = null;
+      hubIntervalMs = 0;
+      return;
+    }
+    let minMs = 30_000;
+    for (const c of streamClients) {
+      if (c.intervalMs < minMs) minMs = c.intervalMs;
+    }
+    minMs = clamp(minMs, minStreamIntervalMs, 30_000);
+    if (hubTimer && hubIntervalMs === minMs) return;
+    if (hubTimer) clearInterval(hubTimer);
+    hubIntervalMs = minMs;
+    hubTimer = setInterval(() => {
+      broadcastTick().catch(() => {});
+    }, minMs);
+    hubTimer.unref?.();
+  };
+
+  const closeStreams = () => {
+    if (hubTimer) clearInterval(hubTimer);
+    hubTimer = null;
+    hubIntervalMs = 0;
+    for (const c of [...streamClients]) {
+      c.closed = true;
+      streamClients.delete(c);
+      try {
+        if (!c.res.writableEnded && !c.res.destroyed) c.res.end();
+      } catch {
+        // Ignore already-closed stream
+      }
+    }
+  };
 
   const sameKey = (given) => {
     if (!pageKey) return true;
@@ -411,7 +529,7 @@ export function createMonitorApp(opts = {}) {
         }
         res.writeHead(204, {
           "Access-Control-Allow-Methods": "GET, OPTIONS",
-          "Access-Control-Allow-Headers": "x-mon-key, content-type",
+          "Access-Control-Allow-Headers": "x-mon-key, content-type, accept, cache-control",
           "Access-Control-Max-Age": "86400",
         });
         return res.end();
@@ -430,6 +548,51 @@ export function createMonitorApp(opts = {}) {
         return sendJson(res, 401, { error: "unauthorized: send x-mon-key header" });
       }
       try {
+        if (pathname === "/api/stream") {
+          if (streamClients.size >= maxStreamClients) {
+            return sendJson(res, 429, { error: "too many concurrent monitor streams" });
+          }
+          const reqInterval = Number(url.searchParams.get("interval"));
+          const intervalMs = clamp(Number.isFinite(reqInterval) && reqInterval > 0 ? reqInterval : 2000, minStreamIntervalMs, 30_000);
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-store, no-transform",
+            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
+          });
+          res.flushHeaders?.();
+          res.write(": connected\n\n");
+
+          const client = {
+            res,
+            intervalMs,
+            lastSentAt: 0,
+            lastWriteAt: Date.now(),
+            closed: false,
+          };
+          streamClients.add(client);
+          const cleanup = () => removeStreamClient(client);
+          req.on("close", cleanup);
+          res.on("close", cleanup);
+          res.on("error", cleanup);
+
+          const nowMs = Date.now();
+          const snap =
+            collector.lastSnapshot && nowMs - collector.lastFullAtMs < 800
+              ? collector.lastSnapshot
+              : await collector.sample({ detailed: true, recordHistory: true, includeGateway: true });
+          if (client.closed || res.writableEnded || res.destroyed) {
+            cleanup();
+            return;
+          }
+          const initFrame = `event: init\ndata: ${JSON.stringify({ snapshot: snap, history: collector.history, intervalMs })}\n\n`;
+          res.write(initFrame);
+          const sentAt = Date.now();
+          client.lastSentAt = sentAt;
+          client.lastWriteAt = sentAt;
+          rescheduleStreamHub();
+          return;
+        }
         if (pathname === "/api/snapshot") {
           const force = url.searchParams.get("force") === "1";
           const nowMs = Date.now();
@@ -526,11 +689,20 @@ export function createMonitorApp(opts = {}) {
     });
   });
 
+  const origClose = server.close.bind(server);
+  server.close = (cb) => {
+    closeStreams();
+    server.closeIdleConnections?.();
+    return origClose(cb);
+  };
+
   const setBoundPort = (p) => {
     boundPort = p;
   };
 
-  return { server, collector, setBoundPort, pageKey };
+  const hasActiveStreams = () => streamClients.size > 0;
+
+  return { server, collector, setBoundPort, pageKey, closeStreams, hasActiveStreams };
 }
 
 let runningPromise = null;
@@ -574,7 +746,7 @@ export async function startServer(options = {}) {
     await new Promise((r) => setTimeout(r, 250));
     await collector.sample({ detailed: true, recordHistory: true, includeGateway: true });
 
-    const { server, setBoundPort } = createMonitorApp({ collector });
+    const { server, setBoundPort, hasActiveStreams } = createMonitorApp({ collector });
 
     const actualPort = await new Promise((resolve, reject) => {
       server.once("error", async (err) => {
@@ -593,9 +765,10 @@ export async function startServer(options = {}) {
       });
     });
 
-    // Gentle background ring-buffer sampler (skips if dashboard already polled recently)
+    // Gentle background ring-buffer sampler (skips if an SSE stream or recent poll already sampled)
     if (server.listening) {
       const timer = setInterval(() => {
+        if (hasActiveStreams()) return;
         const nowMs = Date.now();
         if (nowMs - collector.lastFullAtMs < sampleIntervalSec * 700) return;
         collector.sample({ detailed: false, recordHistory: true, includeGateway: true }).catch(() => {});

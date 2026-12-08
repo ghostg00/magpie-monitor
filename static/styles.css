@@ -192,6 +192,13 @@ html, body {
   box-shadow: 0 0 0 0 currentColor;
   animation: pulse 2s infinite;
 }
+.static-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.7;
+}
 @keyframes pulse {
   0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); }
   70% { box-shadow: 0 0 0 6px transparent; }
@@ -476,6 +483,18 @@ tr.tree-row td { padding: 0; background: color-mix(in srgb, var(--surface-2) 75%
 
 .empty-state { text-align: center; padding: 26px 16px; color: var(--muted); }
 .empty-state strong { display: block; color: var(--text-2); font-size: 13px; margin-bottom: 4px; }
+.jump-btn {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--cyan) 42%, transparent);
+  background: color-mix(in srgb, var(--cyan) 14%, var(--surface-2));
+  color: var(--cyan);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font: 600 12px/1.4 var(--sans);
+  cursor: pointer;
+  transition: background 140ms ease, transform 120ms ease;
+}
+.jump-btn:hover { background: color-mix(in srgb, var(--cyan) 24%, var(--surface-2)); }
 
 /* Ops Panels & Key-Value rows */
 .ops-card { display: flex; flex-direction: column; gap: 10px; }

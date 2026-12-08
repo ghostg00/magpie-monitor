@@ -9,8 +9,14 @@
   const state = {
     snapshot: window.__INIT__?.snapshot || null,
     history: window.__INIT__?.history || [],
-    intervalMs: 5000,
+    intervalMs: 2000,
     timer: null,
+    streamAbort: null,
+    reconnectTimer: null,
+    sseRetryTimer: null,
+    streamMode: "connecting", // "live" | "connecting" | "polling" | "paused"
+    streamFailCount: 0,
+    streamGen: 0,
     fetching: false,
     safePct: 85,
     overrideSessionMb: 0,
@@ -114,11 +120,20 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // Skip redundant innerHTML mutations so unchanged cards/tables never flicker or drop clicks during 1s/2s live updates.
+  const htmlCache = new WeakMap();
+  function setHtml(el, html) {
+    if (!el) return;
+    if (htmlCache.get(el) === html) return;
+    htmlCache.set(el, html);
+    el.innerHTML = html;
+  }
+
   // ---- Sparkline & HiDPI SVG Charts ----
   function renderSparkline(container, values, colorVar, maxVal = 100) {
     if (!container) return;
     if (!values || values.length < 2) {
-      container.innerHTML = `<div class="muted-sm" style="padding-top:12px">等待下一次采样绘制曲线…</div>`;
+      setHtml(container, `<div class="muted-sm" style="padding-top:12px">等待下一次采样绘制曲线…</div>`);
       return;
     }
     const w = 280;
@@ -127,13 +142,15 @@
     const pts = values.map((v, i) => [(i / (values.length - 1)) * w, h - 3 - (Math.max(0, v) / top) * (h - 6)]);
     const dLine = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
     const dArea = `${dLine} L${w},${h} L0,${h} Z`;
-    const gradId = "spk_" + Math.random().toString(36).slice(2, 7);
-    container.innerHTML = `
-      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="width:100%;height:100%;display:block">
+    const gradId = `spk_${container.id || "g"}`;
+    setHtml(
+      container,
+      `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="width:100%;height:100%;display:block">
         <defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(${colorVar})" stop-opacity="0.32"/><stop offset="100%" stop-color="var(${colorVar})" stop-opacity="0.02"/></linearGradient></defs>
         <path d="${dArea}" fill="url(#${gradId})"/>
         <path d="${dLine}" fill="none" stroke="var(${colorVar})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-      </svg>`;
+      </svg>`
+    );
   }
 
   function renderMultiLineChart(container, history, opts) {
@@ -196,7 +213,7 @@
       const coords = history.map((pt, i) => [xOf(i), yOf(Number(s.get(pt)) || 0)]);
       const dLine = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
       if (s.area) {
-        const gid = `cg_${sIdx}_${Math.random().toString(36).slice(2, 6)}`;
+        const gid = `cg_${container.id || "c"}_${sIdx}`;
         defsSvg += `<linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(${s.color})" stop-opacity="0.28"/><stop offset="100%" stop-color="var(${s.color})" stop-opacity="0.01"/></linearGradient>`;
         const dArea = `${dLine} L${coords[coords.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${coords[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
         linesSvg += `<path d="${dArea}" fill="url(#${gid})"/>`;
@@ -298,30 +315,34 @@
     const hm = hMap[snap.health] || hMap.healthy;
     const healthEl = $("healthBadge");
     healthEl.className = hm.cls;
-    healthEl.innerHTML = `<span class="pulse-dot"></span><span>${hm.text}</span>`;
+    setHtml(healthEl, `<span class="pulse-dot"></span><span>${hm.text}</span>`);
 
     const envTag = isContainer
       ? `容器模式 · Cgroup ${snap.meta.cgroupVersion} · 限额 ${fmtBytes(snap.pod.memory.limitBytes, 1)}`
       : `${snap.meta.platform} 主机模式 · 物理内存 ${fmtBytes(snap.host.memory.totalBytes, 1)}`;
     $("metaChips").textContent = `${snap.meta.hostname}  |  ${envTag}  |  运行 ${fmtDuration(snap.meta.uptimeSec)}  |  采样 ${snap.sampleMs}ms  |  更新 ${fmtClock(snap.ts)}`;
     $("footerBuild").textContent = `magpie-monitor v${snap.version} (${snap.build})`;
+    updateStreamStatusUI();
 
     // Alerts
     const alertStrip = $("alertStrip");
     if (snap.alerts && snap.alerts.length > 0) {
       alertStrip.classList.remove("hidden");
-      alertStrip.innerHTML = snap.alerts
-        .map(
-          (a) =>
-            `<div class="alert-item ${a.level === "critical" ? "critical" : "warn"}">
+      setHtml(
+        alertStrip,
+        snap.alerts
+          .map(
+            (a) =>
+              `<div class="alert-item ${a.level === "critical" ? "critical" : "warn"}">
               <span class="pill ${a.level === "critical" ? "pill-bad" : "pill-warn"}">${a.level === "critical" ? "严重" : "预警"}</span>
               <div><div class="alert-title">${esc(a.title)}</div><div class="alert-detail">${esc(a.detail)}</div></div>
             </div>`
-        )
-        .join("");
+          )
+          .join("")
+      );
     } else {
       alertStrip.classList.add("hidden");
-      alertStrip.innerHTML = "";
+      setHtml(alertStrip, "");
     }
 
     // ---- SECTION 1: Server / Container Infrastructure Overview ----
@@ -523,28 +544,33 @@
     if (snap.pod.pids && snap.pod.pids.current != null) {
       bars.push(mkMeter("容器 PIDs 槽位", snap.pod.pids.current, snap.pod.pids.max));
     }
-    $("quotaBars").innerHTML = bars.length ? bars.join("") : `<div class="muted-sm">Linux 环境下自动展示内核 FD / PTY / Cgroup PIDs 配额</div>`;
+    setHtml($("quotaBars"), bars.length ? bars.join("") : `<div class="muted-sm">Linux 环境下自动展示内核 FD / PTY / Cgroup PIDs 配额</div>`);
 
     const disks = snap.disks || [];
     $("diskCountBadge").textContent = `${disks.length} 个挂载点`;
-    $("diskMeters").innerHTML = disks.length
-      ? disks
-          .map((d) => {
-            const cls = d.usedPct >= 90 ? "bad" : d.usedPct >= 80 ? "warn" : "";
-            return `
+    setHtml(
+      $("diskMeters"),
+      disks.length
+        ? disks
+            .map((d) => {
+              const cls = d.usedPct >= 90 ? "bad" : d.usedPct >= 80 ? "warn" : "";
+              return `
               <div class="meter-item">
                 <div class="meter-head"><span>${esc(d.label)}</span><span class="mono">${fmtBytes(d.usedBytes, 1)} / ${fmtBytes(d.totalBytes, 1)} (${d.usedPct.toFixed(1)}%)</span></div>
                 <div class="meter-track"><div class="meter-fill ${cls}" style="width:${Math.min(100, d.usedPct).toFixed(1)}%"></div></div>
               </div>`;
-          })
-          .join("")
-      : `<div class="muted-sm">未获取到磁盘挂载数据</div>`;
+            })
+            .join("")
+        : `<div class="muted-sm">未获取到磁盘挂载数据</div>`
+    );
 
     const hm = snap.host.memory;
-    $("hostInfoList").innerHTML = `
-      <div class="kv-row"><span class="kv-key">节点规格</span><span class="kv-val">${snap.host.cpuCores} 核 · ${fmtBytes(hm.totalBytes, 1)} RAM · ${esc(snap.meta.arch)}</span></div>
+    setHtml(
+      $("hostInfoList"),
+      `<div class="kv-row"><span class="kv-key">节点规格</span><span class="kv-val">${snap.host.cpuCores} 核 · ${fmtBytes(hm.totalBytes, 1)} RAM · ${esc(snap.meta.arch)}</span></div>
       <div class="kv-row"><span class="kv-key">节点可用内存</span><span class="kv-val">${fmtBytes(hm.availableBytes, 1)} 可用 (${fmtBytes(hm.usedBytes, 1)} 已用)</span></div>
-      <div class="kv-row"><span class="kv-key">内核版本</span><span class="kv-val">${esc(snap.meta.kernel)}</span></div>`;
+      <div class="kv-row"><span class="kv-key">内核版本</span><span class="kv-val">${esc(snap.meta.kernel)}</span></div>`
+    );
   }
 
   function renderMagpieService(snap) {
@@ -558,8 +584,10 @@
       coreRows.push(`<div class="kv-row"><span class="kv-key">magpie 主进程</span><span class="kv-val muted-sm">未在当前命名空间发现</span></div>`);
     }
     for (const b of core.bunHosts || []) {
+      const tag = b.runsMonitor ? "bun 宿主 · 含监控" : "bun 宿主";
+      const extra = b.runsMonitor ? ` · 采样 ${snap.sampleMs}ms` : "";
       coreRows.push(
-        `<div class="kv-row"><span class="kv-key"><span class="pill pill-violet">bun 宿主</span> PID ${b.pid}</span><span class="kv-val">${fmtBytes(b.rssBytes, 1)} · ${b.cpuPct}% · ${b.childCount} 子进程 · ${b.fdCount ?? "--"} FD</span></div>`
+        `<div class="kv-row"><span class="kv-key"><span class="pill pill-violet">${tag}</span> PID ${b.pid}</span><span class="kv-val">${fmtBytes(b.rssBytes, 1)} · ${b.cpuPct}% · ${b.childCount} 子进程 · ${b.fdCount ?? "--"} FD${extra}</span></div>`
       );
     }
     if (core.monitor) {
@@ -567,20 +595,23 @@
         `<div class="kv-row"><span class="kv-key"><span class="pill pill-neutral">本监控插件</span> PID ${core.monitor.pid}</span><span class="kv-val">${fmtBytes(core.monitor.rssBytes, 1)} · ${core.monitor.cpuPct}% · ${snap.sampleMs}ms</span></div>`
       );
     }
-    $("coreProcList").innerHTML = coreRows.join("");
+    setHtml($("coreProcList"), coreRows.join(""));
 
     const td = snap.gateway.today;
-    $("todayUsageGrid").innerHTML = td
-      ? `
-        <div class="mini-tile"><span>今日请求 (失败/重试)</span><strong>${fmtCompactNum(td.requests)} <small class="muted-sm">(${td.failed}/${td.retried})</small></strong></div>
+    setHtml(
+      $("todayUsageGrid"),
+      td
+        ? `<div class="mini-tile"><span>今日请求 (失败/重试)</span><strong>${fmtCompactNum(td.requests)} <small class="muted-sm">(${td.failed}/${td.retried})</small></strong></div>
         <div class="mini-tile"><span>Prompt 缓存命中率</span><strong class="${td.cacheHitPct >= 40 ? "accent-good" : ""}">${td.cacheHitPct.toFixed(1)}%</strong></div>
         <div class="mini-tile"><span>今日输入 / 缓存读</span><strong>${fmtCompactNum(td.inputTokens)} / ${fmtCompactNum(td.cacheReadTokens)}</strong></div>
         <div class="mini-tile"><span>今日输出 / 速度</span><strong>${fmtCompactNum(td.outputTokens)} <small class="muted-sm">${td.outputTps > 0 ? td.outputTps.toFixed(1) + " t/s" : ""}</small></strong></div>`
-      : `<div class="muted-sm" style="grid-column:span 2">未获取到 Magpie 今日用量（本地预览或网关未启动）</div>`;
+        : `<div class="muted-sm" style="grid-column:span 2">未获取到 Magpie 今日用量（本地预览或网关未启动）</div>`
+    );
 
     $("gwInflightSummary").textContent = `${snap.gateway.requests} 在途 · ${snap.gateway.waiting} 排队 · ${snap.gateway.toolsParked} 工具挂起`;
     const active = snap.gateway.active || [];
-    $("activeReqList").innerHTML =
+    setHtml(
+      $("activeReqList"),
       active.length === 0
         ? `<div class="muted-sm" style="padding:6px 2px">当前无正在转发的在途请求</div>`
         : active
@@ -592,7 +623,8 @@
                 <div class="mono muted-sm">${esc(a.phase || "run")} · ${(a.millis / 1000).toFixed(1)}s</div>
               </div>`
             )
-            .join("");
+            .join("")
+    );
   }
 
   function renderQuotasSection(snap) {
@@ -616,10 +648,10 @@
         const cnt = quotas.filter((q) => (q.provider || q.name) === id).length;
         fHtml += `<button type="button" class="chip ${state.quotaProvider === id ? "active" : ""}" data-qprov="${esc(id)}">${esc(label)} (${cnt})</button>`;
       }
-      filtersEl.innerHTML = fHtml;
+      setHtml(filtersEl, fHtml);
     } else {
       filtersEl.classList.add("hidden");
-      filtersEl.innerHTML = "";
+      setHtml(filtersEl, "");
     }
 
     const filtered = quotas
@@ -638,11 +670,11 @@
         quotas.length === 0
           ? "暂无已缓存的账号额度数据（Magpie 在触发额度读取后会自动出现在这里，本监控页只读缓存不额外请求上游）。"
           : "当前筛选条件下没有匹配的账号。";
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1"><strong>暂无可展示的账号额度</strong><span>${esc(msg)}</span></div>`;
+      setHtml(grid, `<div class="empty-state" style="grid-column:1/-1"><strong>暂无可展示的账号额度</strong><span>${esc(msg)}</span></div>`);
       return;
     }
 
-    grid.innerHTML = filtered
+    const cardsHtml = filtered
       .map((q) => {
         const cardCls = q.error || (q.minRemaining != null && q.minRemaining < 15) ? "critical" : q.minRemaining != null && q.minRemaining < 30 ? "tight" : "";
         const userLabel = q.alias || q.user || q.kind || "默认账号";
@@ -697,6 +729,7 @@
           </div>`;
       })
       .join("");
+    setHtml(grid, cardsHtml);
   }
 
   function renderAgyModule(snap, est, scopeWord) {
@@ -767,6 +800,17 @@
     ];
     $("agyStatusPills").innerHTML = pills.map((x) => `<span class="pill ${x.n > 0 ? x.cls : "pill-neutral"} mono">${x.label} ${x.n}</span>`).join("");
 
+    // Update tab button counts so users immediately notice historical records
+    const lbTabBtn = document.querySelector('#agyModuleTabs button[data-mtab="leaderboard"]');
+    if (lbTabBtn) {
+      const lbTotal = (agy.leaderboard || []).length;
+      lbTabBtn.textContent = lbTotal > 0 ? `历史长会话内存增长榜单 (${lbTotal})` : "历史长会话内存增长榜单";
+    }
+    const treeTabBtn = document.querySelector('#agyModuleTabs button[data-mtab="tree"]');
+    if (treeTabBtn) {
+      treeTabBtn.textContent = agy.sessionCount > 0 ? `活跃会话与子进程树 (${agy.sessionCount})` : "活跃会话与子进程树";
+    }
+
     // Render all 3 sub-tab panels
     renderAgyTreeTable(agy);
     renderLeaderboardTable(agy);
@@ -786,11 +830,23 @@
 
     const tbody = $("agySessionTbody");
     if (filtered.length === 0) {
-      const msg =
-        agy.sessions.length === 0
-          ? "当前环境中没有存活的 agy / tui-helper 子进程。产生第一条 agy 请求后，这里会自动展示子进程树、单会话内存和并发校准。"
-          : "当前筛选条件下没有匹配的 agy 会话。";
-      tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state"><strong>暂无 agy 会话进程</strong><span>${esc(msg)}</span></div></td></tr>`;
+      if (agy.sessions.length === 0 && agy.completedObservedCount > 0) {
+        const hs = agy.historicalPeakStats;
+        setHtml(
+          tbody,
+          `<tr><td colspan="9"><div class="empty-state">
+          <strong>当前无运行中的 agy 进程（已捕获的 ${agy.completedObservedCount} 条会话均已正常退出并释放内存）</strong>
+          <span>历史实测单会话均值 ${fmtBytes(hs.avg, 0)} · 最高 ${fmtBytes(hs.max, 0)}；发起新请求时会实时展示子进程树。</span>
+          <div style="margin-top:10px"><button type="button" class="jump-btn" data-jump-tab="leaderboard">查看历史长会话内存增长榜单 (${agy.completedObservedCount}) →</button></div>
+        </div></td></tr>`
+        );
+      } else {
+        const msg =
+          agy.sessions.length === 0
+            ? "当前环境中没有存活的 agy / tui-helper 子进程。产生第一条 agy 请求后，这里会自动展示子进程树、单会话内存和并发校准。"
+            : "当前筛选条件下没有匹配的 agy 会话。";
+        setHtml(tbody, `<tr><td colspan="9"><div class="empty-state"><strong>暂无 agy 会话进程</strong><span>${esc(msg)}</span></div></td></tr>`);
+      }
       return;
     }
 
@@ -862,7 +918,7 @@
         html += `<tr class="tree-row"><td colspan="9"><div class="tree-panel">${items}</div></td></tr>`;
       }
     }
-    tbody.innerHTML = html;
+    setHtml(tbody, html);
   }
 
   function renderLeaderboardTable(agy) {
@@ -877,19 +933,21 @@
 
     const tbody = $("leaderboardTbody");
     if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state"><strong>暂无会话内存增长记录</strong><span>随着 agy 会话持续运行或结束，系统会自动记录每条会话的初始内存、峰值内存、净增长量与增长速率。</span></div></td></tr>`;
+      setHtml(tbody, `<tr><td colspan="9"><div class="empty-state"><strong>暂无会话内存增长记录</strong><span>随着 agy 会话持续运行或结束，系统会自动记录每条会话的初始内存、峰值内存、净增长量与增长速率。</span></div></td></tr>`);
       return;
     }
 
-    tbody.innerHTML = list
-      .map((item, idx) => {
-        const rankCls = idx === 0 ? "top1" : idx === 1 ? "top2" : idx === 2 ? "top3" : "";
-        const alivePill = item.alive ? `<span class="pill pill-good">运行中</span>` : `<span class="pill pill-neutral">已结束</span>`;
-        const longPill = item.isLong ? `<span class="pill pill-warn" style="margin-left:3px">长会话</span>` : "";
-        const growthCls = item.growthBytes >= 200 * 1024 * 1024 ? "accent-bad" : item.growthBytes >= 80 * 1024 * 1024 ? "accent-warn" : item.growthBytes > 0 ? "accent-cyan" : "accent-good";
-        const rateTxt = item.growthRateBytesPerMin > 0 ? `+${fmtBytes(item.growthRateBytesPerMin, 1)}/min` : "平稳";
-        const endedNote = !item.alive && item.endedAt ? ` · ${fmtClock(item.endedAt)} 结束` : "";
-        return `
+    setHtml(
+      tbody,
+      list
+        .map((item, idx) => {
+          const rankCls = idx === 0 ? "top1" : idx === 1 ? "top2" : idx === 2 ? "top3" : "";
+          const alivePill = item.alive ? `<span class="pill pill-good">运行中</span>` : `<span class="pill pill-neutral">已结束</span>`;
+          const longPill = item.isLong ? `<span class="pill pill-warn" style="margin-left:3px">长会话</span>` : "";
+          const growthCls = item.growthBytes >= 200 * 1024 * 1024 ? "accent-bad" : item.growthBytes >= 80 * 1024 * 1024 ? "accent-warn" : item.growthBytes > 0 ? "accent-cyan" : "accent-good";
+          const rateTxt = item.growthRateBytesPerMin > 0 ? `+${fmtBytes(item.growthRateBytesPerMin, 1)}/min` : "平稳";
+          const endedNote = !item.alive && item.endedAt ? ` · ${fmtClock(item.endedAt)} 结束` : "";
+          return `
           <tr>
             <td class="num"><span class="rank-num mono ${rankCls}">${idx + 1}</span></td>
             <td>${alivePill}${longPill} <span class="muted-sm mono" style="margin-left:4px">${esc(item.mode)}</span></td>
@@ -901,22 +959,27 @@
             <td class="num mono">${item.maxProcs}</td>
             <td class="mono muted-sm">${esc(([item.workspace, item.modelHint].filter(Boolean).join(" · ") || "--") + endedNote)}</td>
           </tr>`;
-      })
-      .join("");
+        })
+        .join("")
+    );
   }
 
   function renderAgyHygiene(snap) {
     const stg = snap.agyStorage || {};
     const pool = snap.processes.agy.poolReference || {};
-    $("agyStorageList").innerHTML = `
-      <div class="kv-row"><span class="kv-key">/tmp/agy-* 临时工作目录</span><span class="kv-val ${(stg.tmpAgyDirCount || 0) >= 40 ? "accent-warn" : ""}">${stg.tmpAgyDirCount || 0} 个 · ${fmtBytes(stg.tmpAgyBytes || 0, 1)}</span></div>
+    setHtml(
+      $("agyStorageList"),
+      `<div class="kv-row"><span class="kv-key">/tmp/agy-* 临时工作目录</span><span class="kv-val ${(stg.tmpAgyDirCount || 0) >= 40 ? "accent-warn" : ""}">${stg.tmpAgyDirCount || 0} 个 · ${fmtBytes(stg.tmpAgyBytes || 0, 1)}</span></div>
       <div class="kv-row"><span class="kv-key">agy-tui 账号 / brain 会话目录</span><span class="kv-val">${stg.accountCount || 0} 账号 · ${stg.brainSessionCount || 0} brain (${fmtBytes(stg.stateBytes || 0, 1)}${stg.stateTruncated ? "+" : ""})</span></div>
-      <div class="kv-row"><span class="kv-key">Magpie usage.jsonl 日志体积</span><span class="kv-val">${fmtBytes(stg.usageLogBytes || 0, 1)}</span></div>`;
+      <div class="kv-row"><span class="kv-key">Magpie usage.jsonl 日志体积</span><span class="kv-val">${fmtBytes(stg.usageLogBytes || 0, 1)}</span></div>`
+    );
 
-    $("agyPoolConfigList").innerHTML = `
-      <div class="kv-row"><span class="kv-key">agy-tui 预热终端池上限 (MAX_SPARES)</span><span class="kv-val">${pool.tuiMaxSpares ?? 3} 个（空闲 10m 回收）</span></div>
+    setHtml(
+      $("agyPoolConfigList"),
+      `<div class="kv-row"><span class="kv-key">agy-tui 预热终端池上限 (MAX_SPARES)</span><span class="kv-val">${pool.tuiMaxSpares ?? 3} 个（空闲 10m 回收）</span></div>
       <div class="kv-row"><span class="kv-key">agy-tui 工具挂起上限 (MAX_PARKED)</span><span class="kv-val">${pool.tuiMaxParked ?? 32} 个并发挂起</span></div>
-      <div class="kv-row"><span class="kv-key">agy-cli ACP 池默认上限</span><span class="kv-val">${pool.cliMaxProcsDefault ?? 16} 个（AGY_BRIDGE_MAX_PROCS）</span></div>`;
+      <div class="kv-row"><span class="kv-key">agy-cli ACP 池默认上限</span><span class="kv-val">${pool.cliMaxProcsDefault ?? 16} 个（AGY_BRIDGE_MAX_PROCS）</span></div>`
+    );
   }
 
   function renderTopProcesses(snap) {
@@ -948,7 +1011,7 @@
 
     const tbody = $("topProcTbody");
     if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="12"><div class="empty-state"><strong>没有匹配的进程</strong></div></td></tr>`;
+      setHtml(tbody, `<tr><td colspan="12"><div class="empty-state"><strong>没有匹配的进程</strong></div></td></tr>`);
       return;
     }
 
@@ -957,9 +1020,11 @@
       return `<span class="pill ${m[r] || "pill-neutral"}">${esc(r)}</span>`;
     };
 
-    tbody.innerHTML = list
-      .map(
-        (p) => `
+    setHtml(
+      tbody,
+      list
+        .map(
+          (p) => `
         <tr>
           <td class="num mono">${p.pid}</td>
           <td class="num mono muted-sm">${p.ppid}</td>
@@ -974,8 +1039,9 @@
           <td class="num mono muted-sm">${fmtDuration(p.uptimeSec)}</td>
           <td><div class="cmd-cell" title="${esc(p.cmdline)}">${esc(p.cmdline)}</div></td>
         </tr>`
-      )
-      .join("");
+        )
+        .join("")
+    );
   }
 
   function syncAgyTabVisibility() {
@@ -987,11 +1053,67 @@
     $("leaderboardSortSeg").classList.toggle("hidden", t !== "leaderboard");
   }
 
-  // ---- Polling ----
+  // ---- Real-Time SSE Streaming (with automatic polling fallback) ----
+  function updateStreamStatusUI(extraNote = "") {
+    const badge = $("streamBadge");
+    const snap = state.snapshot;
+    const sec = state.intervalMs > 0 ? `${Math.round(state.intervalMs / 1000)}s` : "";
+    const cfg = {
+      live: {
+        cls: "pill pill-good",
+        dot: "pulse-dot",
+        label: `实时推送 · ${sec}`,
+        footer: `SSE 实时推送 (${sec}) · 采样 ${snap?.sampleMs ?? "--"}ms · 切走页面自动断开`,
+      },
+      connecting: {
+        cls: "pill pill-info",
+        dot: "pulse-dot",
+        label: "实时连接中…",
+        footer: extraNote || "正在建立 SSE 实时推送长连接…",
+      },
+      polling: {
+        cls: "pill pill-warn",
+        dot: "pulse-dot",
+        label: `轮询模式 · ${sec}`,
+        footer: extraNote || `已自动降级为 HTTP 轮询 (${sec})，稍后自动重试 SSE 长连接`,
+      },
+      paused: {
+        cls: "pill pill-neutral",
+        dot: "static-dot",
+        label: "已暂停",
+        footer: "已暂停实时推送 · 点击右上角刷新按钮可手动采样一次",
+      },
+    };
+    const item = cfg[state.streamMode] || cfg.connecting;
+    if (badge) {
+      badge.className = item.cls;
+      setHtml(badge, `<span class="${item.dot}"></span><span>${item.label}</span>`);
+    }
+    const footerEl = $("footerStatus");
+    if (footerEl) footerEl.textContent = extraNote || item.footer;
+  }
+
+  function setStreamMode(mode, extraNote = "") {
+    state.streamMode = mode;
+    updateStreamStatusUI(extraNote);
+  }
+
+  function applyHistoryPoint(pt) {
+    if (!pt || typeof pt.ts !== "number") return;
+    const hist = state.history;
+    const last = hist[hist.length - 1];
+    if (!last || pt.ts > last.ts) {
+      hist.push(pt);
+      if (hist.length > 180) hist.splice(0, hist.length - 180);
+    } else if (pt.ts === last.ts) {
+      hist[hist.length - 1] = pt;
+    }
+  }
+
   async function fetchSnapshot(force = false) {
     if (state.fetching) return;
     state.fetching = true;
-    $("btnRefresh")?.classList.add("spinning");
+    if (force) $("btnRefresh")?.classList.add("spinning");
     try {
       const headers = {};
       if (window.__KEY__) headers["x-mon-key"] = window.__KEY__;
@@ -1002,19 +1124,154 @@
       if (Array.isArray(data.history)) state.history = data.history;
       render();
     } catch (err) {
-      $("footerStatus").textContent = `刷新失败 (${err.message})，将自动重试…`;
+      updateStreamStatusUI(`采样失败 (${err.message})，将自动重试…`);
     } finally {
       state.fetching = false;
       $("btnRefresh")?.classList.remove("spinning");
     }
   }
 
-  function resetTimer() {
-    if (state.timer) clearInterval(state.timer);
-    state.timer = null;
-    if (state.intervalMs > 0 && !document.hidden) {
-      state.timer = setInterval(() => fetchSnapshot(false), state.intervalMs);
+  function stopRealtime() {
+    state.streamGen++;
+    if (state.streamAbort) {
+      try {
+        state.streamAbort.abort();
+      } catch {
+        // Ignore abort error
+      }
+      state.streamAbort = null;
     }
+    if (state.timer) {
+      clearInterval(state.timer);
+      state.timer = null;
+    }
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (state.sseRetryTimer) {
+      clearTimeout(state.sseRetryTimer);
+      state.sseRetryTimer = null;
+    }
+  }
+
+  function startPollingFallback(note = "") {
+    stopRealtime();
+    if (state.intervalMs <= 0 || document.hidden) {
+      setStreamMode("paused");
+      return;
+    }
+    setStreamMode("polling", note);
+    state.timer = setInterval(() => fetchSnapshot(false), state.intervalMs);
+    // Periodically try upgrading back to SSE long-connection
+    state.sseRetryTimer = setTimeout(() => {
+      if (!document.hidden && state.intervalMs > 0) {
+        state.streamFailCount = 0;
+        connectStream();
+      }
+    }, 30_000);
+  }
+
+  function dispatchSseBlock(block) {
+    let evName = "message";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) evName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    if (dataLines.length === 0) return;
+    let payload;
+    try {
+      payload = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    if (evName === "init") {
+      if (payload.snapshot) state.snapshot = payload.snapshot;
+      if (Array.isArray(payload.history)) state.history = payload.history;
+      render();
+    } else if (evName === "tick") {
+      if (payload.snapshot) state.snapshot = payload.snapshot;
+      if (payload.point) applyHistoryPoint(payload.point);
+      render();
+    }
+  }
+
+  async function connectStream() {
+    stopRealtime();
+    if (state.intervalMs <= 0 || document.hidden) {
+      setStreamMode("paused");
+      return;
+    }
+    if (typeof ReadableStream === "undefined" || typeof TextDecoder === "undefined") {
+      startPollingFallback("当前浏览器不支持流式读取，已使用轮询模式");
+      return;
+    }
+
+    const gen = ++state.streamGen;
+    const ac = new AbortController();
+    state.streamAbort = ac;
+    setStreamMode("connecting");
+
+    try {
+      const headers = { Accept: "text/event-stream" };
+      if (window.__KEY__) headers["x-mon-key"] = window.__KEY__;
+      const res = await fetch(`api/stream?interval=${state.intervalMs}`, {
+        headers,
+        cache: "no-store",
+        signal: ac.signal,
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+      state.streamFailCount = 0;
+      setStreamMode("live");
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+
+      while (gen === state.streamGen) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        if (buf.includes("\r")) buf = buf.replace(/\r\n/g, "\n");
+        let splitAt;
+        while ((splitAt = buf.indexOf("\n\n")) !== -1) {
+          const block = buf.slice(0, splitAt);
+          buf = buf.slice(splitAt + 2);
+          dispatchSseBlock(block);
+        }
+      }
+
+      if (gen === state.streamGen && !document.hidden && state.intervalMs > 0) {
+        throw new Error("stream closed");
+      }
+    } catch (err) {
+      if (ac.signal.aborted || gen !== state.streamGen) return;
+      state.streamFailCount++;
+      if (state.streamFailCount >= 3) {
+        startPollingFallback(`SSE 暂不可用 (${err.message})，已自动切换为轮询模式`);
+      } else {
+        const delayMs = Math.min(8000, 1000 * 2 ** (state.streamFailCount - 1));
+        setStreamMode("connecting", `SSE 重连中 (${Math.round(delayMs / 1000)}s)…`);
+        state.reconnectTimer = setTimeout(() => {
+          if (gen === state.streamGen && !document.hidden && state.intervalMs > 0) {
+            connectStream();
+          }
+        }, delayMs);
+      }
+    }
+  }
+
+  function startRealtime() {
+    if (state.intervalMs <= 0 || document.hidden) {
+      stopRealtime();
+      setStreamMode("paused");
+      return;
+    }
+    state.streamFailCount = 0;
+    connectStream();
   }
 
   // ---- Event Wiring ----
@@ -1023,7 +1280,7 @@
       document.querySelectorAll(".topbar .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.intervalMs = Number(btn.dataset.interval) || 0;
-      resetTimer();
+      startRealtime();
     });
   });
 
@@ -1102,6 +1359,14 @@
   });
 
   $("agySessionTbody")?.addEventListener("click", (e) => {
+    const jump = e.target.closest("button[data-jump-tab]");
+    if (jump) {
+      const targetTab = jump.dataset.jumpTab;
+      state.agyModuleTab = targetTab;
+      $("agyModuleTabs")?.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.mtab === targetTab));
+      syncAgyTabVisibility();
+      return;
+    }
     const row = e.target.closest("tr.session-row");
     if (!row) return;
     const key = row.dataset.skey;
@@ -1134,15 +1399,16 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      if (state.timer) clearInterval(state.timer);
-      state.timer = null;
+      stopRealtime();
+      if (state.intervalMs > 0) setStreamMode("paused", "页面已切到后台，已自动断开实时流以节省资源");
     } else {
-      fetchSnapshot(false);
-      resetTimer();
+      startRealtime();
     }
   });
 
+  window.addEventListener("pagehide", () => stopRealtime());
+
   syncAgyTabVisibility();
   render();
-  resetTimer();
+  startRealtime();
 })();

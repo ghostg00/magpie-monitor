@@ -118,3 +118,102 @@ test("package.json and index.mjs satisfy Magpie page+service plugin manifest con
   assert.equal(typeof mod.default?.server, "function");
   assert.equal(mod.default.id, "magpie-monitor");
 });
+
+test("SSE /api/stream enforces auth, emits init + incremental tick events, and stops sampling on disconnect", async () => {
+  const collector = new TelemetryCollector({
+    gatewayClient: {
+      readRuntime: async () => ({
+        reachable: true,
+        gatewayUrl: "http://127.0.0.1:3425",
+        requests: 1,
+        waiting: 0,
+        toolsParked: 0,
+        active: [],
+        lanes: [],
+        keyLanes: [],
+        today: null,
+        quotas: [],
+      }),
+      readAgyStorage: () => ({
+        tmpDir: "/tmp",
+        tmpAgyDirCount: 0,
+        tmpAgyBytes: 0,
+        tuiAccountsDir: "/tmp/none",
+        accountCount: 0,
+        brainSessionCount: 0,
+        stateBytes: 0,
+        stateTruncated: false,
+        usageLogBytes: 0,
+      }),
+    },
+  });
+
+  const { server, setBoundPort, pageKey, hasActiveStreams } = createMonitorApp({
+    collector,
+    pageKey: "sse-secret",
+    minStreamIntervalMs: 80,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  setBoundPort(port);
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Unauthorized stream request rejected
+    const unauth = await fetch(`${base}/api/stream`);
+    assert.equal(unauth.status, 401);
+    await unauth.text();
+
+    const ac = new AbortController();
+    const res = await fetch(`${base}/api/stream?interval=100`, {
+      headers: { "x-mon-key": pageKey, Origin: "null", Accept: "text/event-stream" },
+      signal: ac.signal,
+    });
+    assert.equal(res.status, 200);
+    assert.ok((res.headers.get("content-type") || "").startsWith("text/event-stream"));
+    assert.equal(res.headers.get("x-accel-buffering"), "no");
+    assert.equal(res.headers.get("access-control-allow-origin"), "null");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    const events = [];
+
+    const deadline = Date.now() + 3000;
+    while (events.length < 2 && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let ev = "";
+        let data = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) ev = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trimStart();
+        }
+        if (ev && data) events.push({ ev, data: JSON.parse(data) });
+      }
+    }
+
+    assert.equal(hasActiveStreams(), true);
+    assert.equal(events[0]?.ev, "init");
+    assert.ok(events[0]?.data?.snapshot);
+    assert.ok(Array.isArray(events[0]?.data?.history));
+    assert.equal(events[1]?.ev, "tick");
+    assert.ok(events[1]?.data?.snapshot);
+    assert.ok(events[1]?.data?.point, "tick event should send incremental history point");
+
+    ac.abort();
+    await reader.cancel().catch(() => {});
+    // Give socket close event a tick to propagate
+    for (let i = 0; i < 20 && hasActiveStreams(); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(hasActiveStreams(), false, "SSE hub must stop when last client disconnects");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

@@ -15,7 +15,7 @@
 
 - **零核心改动、零业务链路侵入**：不注册任何 `onRequest` / `middleware` / `fetch` 钩子，对 AI 请求转发 0ms 额外延迟；
 - **纯只读接口**：仅允许 `GET`，不提供杀进程/写配置等危险接口；绝不读取 `/proc/<pid>/environ`，命令行敏感参数自动脱敏；
-- **极低自身开销**：Linux 下直读 `/proc` 与 `/sys/fs/cgroup` 虚拟文件，不 fork `ps`/`top`/`df`；页面切走自动停高频轮询；
+- **极低自身开销 & 实时推送**：Linux 下直读 `/proc` 与 `/sys/fs/cgroup` 虚拟文件，不 fork `ps`/`top`/`df`；默认通过 **SSE (`text/event-stream`)** 单连接增量推送（支持 1s / 2s / 5s / 暂停，服务端多标签页共享同一采样器，异常自动降级轮询），切走或关闭页面自动断开实时流；
 - **原生安全反代**：仅监听 `127.0.0.1`，在 `magpie web` 远程浏览器模式下由 Magpie `/_magpie/service/` 自动反代并复用登录鉴权。
 
 ## 安装
