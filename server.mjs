@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SessionTracker, analyzeProcesses, estimateConcurrency, evaluateAlerts } from "./lib/agy_analyzer.mjs";
+import { buildAgentDiagnosis, buildAgentTelemetry } from "./lib/agent_report.mjs";
 import { readCgroup } from "./lib/cgroup.mjs";
 import { collectDarwinSnapshot } from "./lib/darwin_fallback.mjs";
 import { clamp, parsePositiveInt, round } from "./lib/format.mjs";
@@ -458,6 +459,30 @@ export function createMonitorApp(opts = {}) {
     return timingSafeEqual(Buffer.from(given), Buffer.from(pageKey));
   };
 
+  // Authorize read-only API requests using EITHER:
+  // 1. The page's per-run x-mon-key (used by the embedded UI iframe), OR
+  // 2. A valid, enabled, non-restricted Magpie Gateway Key (Authorization: Bearer / x-api-key)
+  //    verified live against Magpie's main process (/v1/magpie/limit) — following main-process permissions.
+  const authorizeApi = async (req) => {
+    const monKey = String(req.headers["x-mon-key"] || "");
+    if (monKey && sameKey(monKey)) return { ok: true, via: "page-key" };
+    if (!pageKey) return { ok: true, via: "open" };
+
+    let bearer = "";
+    const authHdr = String(req.headers.authorization || "");
+    if (/^bearer\s+/i.test(authHdr)) {
+      bearer = authHdr.replace(/^bearer\s+/i, "").trim();
+    } else if (req.headers["x-api-key"]) {
+      bearer = String(req.headers["x-api-key"]).trim();
+    }
+    if (bearer && typeof collector.gatewayClient?.verifyGatewayKey === "function") {
+      const check = await collector.gatewayClient.verifyGatewayKey(bearer);
+      if (check?.ok) return { ok: true, via: "magpie-gateway-key", keyName: check.keyName };
+      return { ok: false, error: check?.reason || "unauthorized gateway key" };
+    }
+    return { ok: false, error: "unauthorized: send x-mon-key or Authorization: Bearer <magpie-gateway-key>" };
+  };
+
   const hostAllowed = (req) => {
     const raw = String(req.headers.host || "").toLowerCase();
     const hostName = (raw.match(/^(\[[^\]]+\]|[^:]+)/) || [])[1] || "";
@@ -529,7 +554,7 @@ export function createMonitorApp(opts = {}) {
         }
         res.writeHead(204, {
           "Access-Control-Allow-Methods": "GET, OPTIONS",
-          "Access-Control-Allow-Headers": "x-mon-key, content-type, accept, cache-control",
+          "Access-Control-Allow-Headers": "x-mon-key, authorization, x-api-key, content-type, accept, cache-control",
           "Access-Control-Max-Age": "86400",
         });
         return res.end();
@@ -544,10 +569,32 @@ export function createMonitorApp(opts = {}) {
       if (pathname === "/api/health") {
         return sendJson(res, 200, { ok: true, version: VERSION, platform: collector.platform });
       }
-      if (!sameKey(String(req.headers["x-mon-key"] || ""))) {
-        return sendJson(res, 401, { error: "unauthorized: send x-mon-key header" });
+      const auth = await authorizeApi(req);
+      if (!auth.ok) {
+        return sendJson(res, 401, { error: auth.error });
       }
       try {
+        if (pathname === "/api/agent/telemetry") {
+          const scope = String(url.searchParams.get("scope") || "summary").toLowerCase();
+          const includeHistory = url.searchParams.get("history") === "1" || url.searchParams.get("history") === "true";
+          const force = url.searchParams.get("force") === "1";
+          const nowMs = Date.now();
+          const snap =
+            !force && collector.lastSnapshot && nowMs - collector.lastFullAtMs < 800
+              ? collector.lastSnapshot
+              : await collector.sample({ detailed: true, recordHistory: true, includeGateway: true });
+          return sendJson(res, 200, buildAgentTelemetry(snap, collector.history, { scope, includeHistory }));
+        }
+        if (pathname === "/api/agent/diagnose") {
+          const safePct = Number(url.searchParams.get("safePct"));
+          const force = url.searchParams.get("force") === "1";
+          const nowMs = Date.now();
+          const snap =
+            !force && collector.lastSnapshot && nowMs - collector.lastFullAtMs < 800
+              ? collector.lastSnapshot
+              : await collector.sample({ detailed: true, recordHistory: true, includeGateway: true });
+          return sendJson(res, 200, buildAgentDiagnosis(snap, { safeMemoryPct: Number.isFinite(safePct) ? safePct : undefined }));
+        }
         if (pathname === "/api/stream") {
           if (streamClients.size >= maxStreamClients) {
             return sendJson(res, 429, { error: "too many concurrent monitor streams" });
@@ -706,6 +753,11 @@ export function createMonitorApp(opts = {}) {
 }
 
 let runningPromise = null;
+let sharedCollector = null;
+
+export function getSharedCollector() {
+  return sharedCollector;
+}
 
 async function reuseExistingServer(port) {
   try {
@@ -721,7 +773,8 @@ async function reuseExistingServer(port) {
 export async function startServer(options = {}) {
   if (runningPromise) return runningPromise;
 
-  const port = parsePositiveInt(options.port ?? process.env.PORT, DEFAULT_PORT, 0, 65535);
+  const rawPort = options.port ?? process.env.PORT;
+  const port = rawPort === undefined || rawPort === null || rawPort === "" ? DEFAULT_PORT : parsePositiveInt(rawPort, DEFAULT_PORT, 0, 65535);
   const sampleIntervalSec = parsePositiveInt(
     options.sampleIntervalSec ?? process.env.MONITOR_SAMPLE_SEC,
     10,
@@ -740,6 +793,7 @@ export async function startServer(options = {}) {
       gatewayPort: extractPortFromUrl(gwUrl, 3425),
       gatewayClient,
     });
+    sharedCollector = collector;
 
     // Warm up two quick samples 250ms apart so the very first render has real delta CPU/Net rates.
     await collector.sample({ detailed: true, recordHistory: false, includeGateway: false });

@@ -30,6 +30,11 @@
     procSearch: "",
     procRole: "all",
     procSort: "rss",
+    drawerOpen: false,
+    drawerTab: "service", // "service" | "net" | "infra" | "agy" | "procs" | "agent"
+    agentScope: "diagnose",
+    agentJsonText: "",
+    lastAgentFetchAt: 0,
   };
 
   // ---- Theme init (respects ?theme=dark|light from Magpie bridge) ----
@@ -320,7 +325,8 @@
     const envTag = isContainer
       ? `容器模式 · Cgroup ${snap.meta.cgroupVersion} · 限额 ${fmtBytes(snap.pod.memory.limitBytes, 1)}`
       : `${snap.meta.platform} 主机模式 · 物理内存 ${fmtBytes(snap.host.memory.totalBytes, 1)}`;
-    $("metaChips").textContent = `${snap.meta.hostname}  |  ${envTag}  |  运行 ${fmtDuration(snap.meta.uptimeSec)}  |  采样 ${snap.sampleMs}ms  |  更新 ${fmtClock(snap.ts)}`;
+    const magpieVer = snap.gateway?.info?.version ? `Magpie v${snap.gateway.info.version}  |  ` : "";
+    $("metaChips").textContent = `${snap.meta.hostname}  |  ${magpieVer}${envTag}  |  运行 ${fmtDuration(snap.meta.uptimeSec)}  |  采样 ${snap.sampleMs}ms  |  更新 ${fmtClock(snap.ts)}`;
     $("footerBuild").textContent = `magpie-monitor v${snap.version} (${snap.build})`;
     updateStreamStatusUI();
 
@@ -387,8 +393,9 @@
     // KPI 2: CPU
     $("cpuCardTitle").textContent = isContainer ? "容器 CPU 与宿主机负载" : "系统 CPU 与负载";
     $("cpuPctBig").textContent = `${Number(snap.pod.cpuPct || 0).toFixed(1)}%`;
+    const coresUsed = Number(snap.pod.cpuCoresUsed || 0).toFixed(2);
     $("cpuCoresSub").textContent =
-      snap.pod.cpuLimitCores != null ? `${snap.pod.cpuCoresUsed} / ${snap.pod.cpuLimitCores} 核` : `${snap.pod.cpuCoresUsed} / ${snap.host.cpuCores} 核`;
+      snap.pod.cpuLimitCores != null ? `${coresUsed} / ${snap.pod.cpuLimitCores} 核` : `${coresUsed} / ${snap.host.cpuCores} 核`;
     const thrBadge = $("cpuThrottleBadge");
     if (snap.pod.cpuThrottleDeltaPct >= 15) {
       thrBadge.className = "pill pill-warn mono";
@@ -430,13 +437,20 @@
     $("gwActiveSub").textContent = `在途 · ${gw.waiting || 0} 排队`;
     const td = gw.today;
     const quotaCount = (gw.quotas || []).length;
-    $("gwQuickPills").innerHTML = `
-      <span class="pill pill-info mono">工具挂起 ${gw.toolsParked || 0}</span>
+    setHtml(
+      $("gwQuickPills"),
+      `<span class="pill pill-info mono">工具挂起 ${gw.toolsParked || 0}</span>
       <span class="pill pill-violet mono">账号卡 ${quotaCount}</span>
-      ${td ? `<span class="pill pill-good mono">缓存 ${td.cacheHitPct.toFixed(1)}%</span>` : ""}`;
-    $("gwFoot").innerHTML = td
-      ? `<span>今日请求 <strong class="mono">${fmtCompactNum(td.requests)}</strong> (错 ${td.failed})</span><span>速度 <strong class="mono">${td.outputTps > 0 ? td.outputTps.toFixed(1) + " t/s" : "--"}</strong></span>`
-      : `<span>今日用量 <strong class="mono">--</strong></span><span>agy 会话 <strong class="mono">${snap.processes.agy.sessionCount}</strong></span>`;
+      ${td ? `<span class="pill pill-good mono">缓存 ${td.cacheHitPct.toFixed(1)}%</span>` : ""}
+      ${td && td.meanTtftMs != null ? `<span class="pill pill-neutral mono">TTFT ${td.meanTtftMs}ms</span>` : ""}`
+    );
+    const tpsText = td && td.outputTps > 0 ? `${td.outputTpsIsFloor ? "≥" : ""}${td.outputTps.toFixed(1)} t/s` : "--";
+    setHtml(
+      $("gwFoot"),
+      td
+        ? `<span>今日请求 <strong class="mono">${fmtCompactNum(td.requests)}</strong> (错 ${td.failed})</span><span>速度 <strong class="mono">${tpsText}</strong></span>`
+        : `<span>今日用量 <strong class="mono">--</strong></span><span>agy 会话 <strong class="mono">${snap.processes.agy.sessionCount}</strong></span>`
+    );
 
     // Row 2: Charts
     renderMultiLineChart($("memChartStage"), state.history, {
@@ -447,22 +461,24 @@
       yMax: Math.max(est.safeLimit, memWs * 1.15),
       yFmt: (v) => fmtBytes(v, 1),
       threshold: { value: est.safeLimit, label: `${est.safePct}% 安全线 (${fmtBytes(est.safeLimit, 1)})` },
-      emptyMsg: "每 5 秒自动采样，2 个点后绘制内存曲线",
+      emptyMsg: "实时推送，2 个点后绘制内存曲线",
     });
     renderRightChart();
 
-    // Row 3: Infrastructure Details
-    renderInfraDetails(snap);
-
-    // ---- SECTION 2: Magpie Service Runtime & Per-Account Quotas ----
-    renderMagpieService(snap);
+    // ---- SECTION 2: Compact Service Pulse + Per-Account Quotas ----
+    renderServicePulse(snap);
     renderQuotasSection(snap);
 
     // ---- SECTION 3: Specialized Module (agy) ----
     renderAgyModule(snap, est, scopeWord);
 
-    // ---- SECTION 4: Global Top Processes ----
-    renderTopProcesses(snap);
+    // ---- SECTION 4: Progressive Disclosure Dock (1-line live summaries + anomaly dots) ----
+    renderDockSummaries(snap);
+
+    // ---- Lazy Live Drawer (only mutates DOM while drawer is open!) ----
+    if (state.drawerOpen) {
+      renderActiveDrawerTab(snap);
+    }
   }
 
   function renderRightChart() {
@@ -504,25 +520,127 @@
     }
   }
 
-  function renderInfraDetails(snap) {
+  function renderServicePulse(snap) {
+    const core = snap.processes.core || {};
+    const gw = snap.gateway || {};
+    const info = gw.info || null;
+    const td = gw.today;
+    const acc = gw.accounts;
+    const items = [];
+
+    if (info?.draining) {
+      items.push(`<span class="pill pill-bad">DRAINING 下线中</span>`);
+    }
+    if (info?.version) {
+      items.push(`<span class="pulse-item"><span class="pill pill-info mono">v${esc(info.version)}</span><span class="muted-sm">${info.modelsCount || 0} 模型</span></span>`);
+    }
+    if (core.magpie) {
+      items.push(`<span class="pulse-item"><span class="pill pill-info">magpie</span><strong class="mono">${fmtBytes(core.magpie.rssBytes, 1)}</strong><span class="muted-sm mono">CPU ${core.magpie.cpuPct}%</span></span>`);
+    }
+    const bun = (core.bunHosts || [])[0];
+    if (bun) {
+      items.push(`<span class="pulse-item"><span class="pill pill-violet">${bun.runsMonitor ? "bun · 含监控" : "bun"}</span><strong class="mono">${fmtBytes(bun.rssBytes, 1)}</strong><span class="muted-sm mono">${bun.cpuPct}%</span></span>`);
+    }
+    if (acc && acc.total > 0) {
+      items.push(`<span class="pulse-item">账号 <strong class="mono">${acc.enabled}/${acc.total}</strong> 启用</span>`);
+    }
+    if (td) {
+      items.push(
+        `<span class="pulse-item">今日 <strong class="mono">${fmtCompactNum(td.requests)}</strong> 请求${td.failed > 0 ? ` · <span class="accent-warn mono">失败 ${td.failed}</span>` : ""} · 缓存 <strong class="mono">${td.cacheHitPct.toFixed(1)}%</strong>${td.meanTtftMs != null ? ` · TTFT <strong class="mono">${td.meanTtftMs}ms</strong>` : ""}</span>`
+      );
+    }
+    setHtml($("servicePulseItems"), items.join(`<span class="pulse-sep">|</span>`) || `<span class="muted-sm">Magpie 服务信息采集中…</span>`);
+  }
+
+  function setDockDot(btnId, dotId, level) {
+    const btn = $(btnId);
+    const dot = $(dotId);
+    if (btn) {
+      btn.classList.toggle("has-warn", level === "warn");
+      btn.classList.toggle("has-critical", level === "critical");
+    }
+    if (dot) {
+      dot.classList.toggle("hidden", !level);
+      dot.classList.toggle("warn", level === "warn");
+      dot.classList.toggle("critical", level === "critical");
+    }
+  }
+
+  function renderDockSummaries(snap) {
+    const st = snap.tcp?.states || {};
+    const lim = snap.limits || {};
+    const cw = st.CLOSE_WAIT || 0;
+    const fds = snap.processes.totalOpenFds;
+    const fdMax = lim.processMaxFdsSoft || lim.systemMaxFds || 0;
+    const ptyCur = lim.ptyCurrent ?? snap.processes.agy.totalPtyFds;
+    const ptyMax = lim.ptyMax || 0;
+    $("dockNetSummary").textContent = `${st.ESTABLISHED || 0} ESTAB${cw > 0 ? ` · ${cw} CW` : ""} · ${fds != null ? fds + " FD" : "--"}${ptyMax ? ` · ${ptyCur}/${ptyMax} PTY` : ""}`;
+    const netLvl = cw >= 200 || (fdMax > 0 && fds / fdMax >= 0.9) || (ptyMax > 0 && ptyCur / ptyMax >= 0.9)
+      ? "critical"
+      : cw >= 50 || (fdMax > 0 && fds / fdMax >= 0.75) || (ptyMax > 0 && ptyCur / ptyMax >= 0.75)
+        ? "warn"
+        : "";
+    setDockDot("dockBtnNet", "dockDotNet", netLvl);
+
+    const disks = snap.disks || [];
+    const maxDisk = disks.reduce((a, b) => (b.usedPct > (a?.usedPct || -1) ? b : a), null);
+    $("dockInfraSummary").textContent = `${maxDisk ? `${maxDisk.path} ${maxDisk.usedPct.toFixed(0)}%` : "磁盘 --"} · ${snap.host.cpuCores}核 ${fmtBytes(snap.host.memory.totalBytes, 0)}`;
+    const infraLvl = (snap.pod.memory.oomKillCount || 0) > 0 || (maxDisk && maxDisk.usedPct >= 90)
+      ? "critical"
+      : maxDisk && maxDisk.usedPct >= 80
+        ? "warn"
+        : "";
+    setDockDot("dockBtnInfra", "dockDotInfra", infraLvl);
+
+    const gw = snap.gateway || {};
+    const plugins = gw.plugins || [];
+    const enabledPlg = plugins.filter((p) => p.enabled).length;
+    $("dockServiceSummary").textContent = `${gw.info?.version ? "v" + gw.info.version : "网关"} · ${enabledPlg} 插件 · ${gw.requests || 0} 在途 · ${gw.today ? gw.today.requests + " 今日" : "--"}`;
+    const svcLvl = gw.info?.draining || !gw.reachable ? "critical" : gw.today && gw.today.requests >= 5 && gw.today.errorRatePct >= 15 ? "warn" : "";
+    setDockDot("dockBtnService", "dockDotService", svcLvl);
+
+    const stg = snap.agyStorage || {};
+    $("dockAgySummary").textContent = `${stg.tmpAgyDirCount || 0} 临时目录 · ${stg.accountCount || 0} 账号 · ${stg.brainSessionCount || 0} brain`;
+    const agyLvl = (stg.tmpAgyDirCount || 0) >= 80 ? "critical" : (stg.tmpAgyDirCount || 0) >= 40 ? "warn" : "";
+    setDockDot("dockBtnAgy", "dockDotAgy", agyLvl);
+
+    const z = snap.processes.totalZombies || 0;
+    $("dockProcSummary").textContent = `共 ${snap.processes.totalProcesses} 进程${z > 0 ? ` · ${z} 僵尸` : ""}`;
+    setDockDot("dockBtnProcs", "dockDotProcs", z > 0 ? "warn" : "");
+
+    const anyCrit = [netLvl, infraLvl, svcLvl, agyLvl].includes("critical");
+    const anyWarn = anyCrit || [netLvl, infraLvl, svcLvl, agyLvl].includes("warn") || z > 0;
+    const warnDot = $("drawerWarnDot");
+    if (warnDot) {
+      warnDot.classList.toggle("hidden", !anyWarn);
+      warnDot.classList.toggle("critical", anyCrit);
+      warnDot.classList.toggle("warn", !anyCrit && anyWarn);
+    }
+  }
+
+  function renderDrawerNet(snap) {
     const tcp = snap.tcp;
     const st = tcp.states || {};
     $("tcpDetailBadge").textContent = `${tcp.total}${tcp.truncated ? "+" : ""} 总连接`;
     const cwCls = (st.CLOSE_WAIT || 0) >= 200 ? "bad" : (st.CLOSE_WAIT || 0) >= 50 ? "warn" : "";
-    $("tcpStateGrid").innerHTML = `
-      <div class="tcp-cell"><span>ESTABLISHED</span><strong class="accent-good">${st.ESTABLISHED || 0}</strong></div>
+    setHtml(
+      $("tcpStateGrid"),
+      `<div class="tcp-cell"><span>ESTABLISHED</span><strong class="accent-good">${st.ESTABLISHED || 0}</strong></div>
       <div class="tcp-cell"><span>TIME_WAIT</span><strong>${st.TIME_WAIT || 0}</strong></div>
       <div class="tcp-cell ${cwCls}"><span>CLOSE_WAIT</span><strong>${st.CLOSE_WAIT || 0}</strong></div>
       <div class="tcp-cell"><span>LISTEN</span><strong>${st.LISTEN || 0}</strong></div>
       <div class="tcp-cell"><span>SYN_SENT</span><strong>${st.SYN_SENT || 0}</strong></div>
-      <div class="tcp-cell"><span>FIN_WAIT</span><strong>${(st.FIN_WAIT1 || 0) + (st.FIN_WAIT2 || 0)}</strong></div>`;
+      <div class="tcp-cell"><span>FIN_WAIT</span><strong>${(st.FIN_WAIT1 || 0) + (st.FIN_WAIT2 || 0)}</strong></div>`
+    );
 
     const bd = tcp.breakdown || {};
-    $("tcpBreakdown").innerHTML = `
-      <span>入站网关 <strong>${bd.inboundGateway || 0}</strong></span>
+    setHtml(
+      $("tcpBreakdown"),
+      `<span>入站网关 <strong>${bd.inboundGateway || 0}</strong></span>
       <span>入站 Web <strong>${bd.inboundWeb || 0}</strong></span>
       <span>出站 HTTPS <strong>${bd.outboundHttps || 0}</strong></span>
-      <span>其他活跃 <strong>${bd.outboundOther || 0}</strong></span>`;
+      <span>其他活跃 <strong>${bd.outboundOther || 0}</strong></span>`
+    );
 
     const bars = [];
     const lim = snap.limits || {};
@@ -545,7 +663,9 @@
       bars.push(mkMeter("容器 PIDs 槽位", snap.pod.pids.current, snap.pod.pids.max));
     }
     setHtml($("quotaBars"), bars.length ? bars.join("") : `<div class="muted-sm">Linux 环境下自动展示内核 FD / PTY / Cgroup PIDs 配额</div>`);
+  }
 
+  function renderDrawerInfra(snap) {
     const disks = snap.disks || [];
     $("diskCountBadge").textContent = `${disks.length} 个挂载点`;
     setHtml(
@@ -564,16 +684,53 @@
         : `<div class="muted-sm">未获取到磁盘挂载数据</div>`
     );
 
+    const pm = snap.pod?.memory || {};
+    const cgRows = [];
+    cgRows.push(`<div class="kv-row"><span class="kv-key">Cgroup 版本</span><span class="kv-val">${esc(snap.meta.cgroupVersion || "none")}</span></div>`);
+    if (pm.workingSetBytes != null) cgRows.push(`<div class="kv-row"><span class="kv-key">容器 WorkingSet / 限额</span><span class="kv-val">${fmtBytes(pm.workingSetBytes, 2)} / ${pm.limitBytes ? fmtBytes(pm.limitBytes, 1) : "无限制"}</span></div>`);
+    if (pm.anonBytes != null) cgRows.push(`<div class="kv-row"><span class="kv-key">匿名内存 (Anon) / 缓存 (Inactive File)</span><span class="kv-val">${fmtBytes(pm.anonBytes, 1)} / ${fmtBytes(pm.inactiveFileBytes || 0, 1)}</span></div>`);
+    if (pm.peakBytes != null) cgRows.push(`<div class="kv-row"><span class="kv-key">容器历史内存峰值 / Swap</span><span class="kv-val">${fmtBytes(pm.peakBytes, 1)} / ${fmtBytes(pm.swapCurrentBytes || 0, 1)}</span></div>`);
+    cgRows.push(`<div class="kv-row"><span class="kv-key">OOMKill 累计次数 / CPU 限流周期</span><span class="kv-val ${(pm.oomKillCount || 0) > 0 ? "accent-bad" : ""}">${pm.oomKillCount || 0} 次 OOM · ${snap.pod.cpuNrThrottled || 0}/${snap.pod.cpuNrPeriods || 0} 周期</span></div>`);
+    setHtml($("drawerCgroupDetails"), cgRows.join(""));
+
     const hm = snap.host.memory;
     setHtml(
       $("hostInfoList"),
       `<div class="kv-row"><span class="kv-key">节点规格</span><span class="kv-val">${snap.host.cpuCores} 核 · ${fmtBytes(hm.totalBytes, 1)} RAM · ${esc(snap.meta.arch)}</span></div>
       <div class="kv-row"><span class="kv-key">节点可用内存</span><span class="kv-val">${fmtBytes(hm.availableBytes, 1)} 可用 (${fmtBytes(hm.usedBytes, 1)} 已用)</span></div>
+      <div class="kv-row"><span class="kv-key">平均负载 (1m / 5m / 15m)</span><span class="kv-val">${snap.host.load.load1.toFixed(2)} / ${snap.host.load.load5.toFixed(2)} / ${snap.host.load.load15.toFixed(2)}</span></div>
       <div class="kv-row"><span class="kv-key">内核版本</span><span class="kv-val">${esc(snap.meta.kernel)}</span></div>`
     );
   }
 
   function renderMagpieService(snap) {
+    const gw = snap.gateway || {};
+    const info = gw.info || null;
+    const acc = gw.accounts;
+    const metaRows = [];
+    metaRows.push(
+      `<div class="kv-row"><span class="kv-key">Magpie 版本与状态</span><span class="kv-val">${info?.version ? "v" + esc(info.version) : "未知"}${info?.draining ? ` <span class="pill pill-bad">DRAINING</span>` : ` <span class="pill pill-good">运行中</span>`}</span></div>`
+    );
+    metaRows.push(
+      `<div class="kv-row"><span class="kv-key">网关目录模型数 / MCP Hub</span><span class="kv-val">${info?.modelsCount ?? "--"} 模型 · MCP Router ${info?.mcpHub ? "开启" : "关闭"}</span></div>`
+    );
+    if (acc) {
+      metaRows.push(
+        `<div class="kv-row"><span class="kv-key">已配置供应商与账号</span><span class="kv-val">${acc.byProvider.length} 供应商 · ${acc.enabled}/${acc.total} 账号启用</span></div>`
+      );
+    }
+    setHtml($("drawerServiceMeta"), metaRows.join(""));
+
+    const plugins = gw.plugins || [];
+    setHtml(
+      $("drawerPluginPills"),
+      plugins.length
+        ? plugins
+            .map((p) => `<span class="pill ${p.enabled ? "pill-good" : "pill-neutral"} mono">${esc(p.spec)}${p.enabled ? "" : " (关)"}</span>`)
+            .join("")
+        : `<span class="muted-sm">未检测到已安装社区插件</span>`
+    );
+
     const core = snap.processes.core;
     const coreRows = [];
     if (core.magpie) {
@@ -597,23 +754,38 @@
     }
     setHtml($("coreProcList"), coreRows.join(""));
 
-    const td = snap.gateway.today;
+    const td = gw.today;
+    const tpsText = td && td.outputTps > 0 ? `${td.outputTpsIsFloor ? "≥" : ""}${td.outputTps.toFixed(1)} t/s` : "--";
     setHtml(
       $("todayUsageGrid"),
       td
         ? `<div class="mini-tile"><span>今日请求 (失败/重试)</span><strong>${fmtCompactNum(td.requests)} <small class="muted-sm">(${td.failed}/${td.retried})</small></strong></div>
         <div class="mini-tile"><span>Prompt 缓存命中率</span><strong class="${td.cacheHitPct >= 40 ? "accent-good" : ""}">${td.cacheHitPct.toFixed(1)}%</strong></div>
         <div class="mini-tile"><span>今日输入 / 缓存读</span><strong>${fmtCompactNum(td.inputTokens)} / ${fmtCompactNum(td.cacheReadTokens)}</strong></div>
-        <div class="mini-tile"><span>今日输出 / 速度</span><strong>${fmtCompactNum(td.outputTokens)} <small class="muted-sm">${td.outputTps > 0 ? td.outputTps.toFixed(1) + " t/s" : ""}</small></strong></div>`
+        <div class="mini-tile"><span>今日输出 / TTFT / 速度</span><strong>${fmtCompactNum(td.outputTokens)} <small class="muted-sm">${td.meanTtftMs != null ? td.meanTtftMs + "ms · " : ""}${tpsText}</small></strong></div>`
         : `<div class="muted-sm" style="grid-column:span 2">未获取到 Magpie 今日用量（本地预览或网关未启动）</div>`
     );
 
-    $("gwInflightSummary").textContent = `${snap.gateway.requests} 在途 · ${snap.gateway.waiting} 排队 · ${snap.gateway.toolsParked} 工具挂起`;
-    const active = snap.gateway.active || [];
+    const topModels = td?.byModel || [];
+    setHtml(
+      $("drawerModelBreakdown"),
+      topModels.length
+        ? topModels
+            .slice(0, 8)
+            .map(
+              (m) =>
+                `<div class="kv-row"><span class="kv-key">${esc(m.name || m.model || m.id)}${m.provider ? ` <span class="muted-sm">(${esc(m.provider)})</span>` : ""}</span><span class="kv-val">${m.requests} 次${m.failed ? ` · <span class="accent-warn">错${m.failed}</span>` : ""} · ${fmtCompactNum(m.inputTokens + m.outputTokens)} tok${m.costUsd > 0 ? ` · $${m.costUsd.toFixed(3)}` : ""}</span></div>`
+            )
+            .join("")
+        : `<div class="muted-sm">今日尚无分模型调用统计</div>`
+    );
+
+    $("gwInflightSummary").textContent = `${gw.requests} 在途 · ${gw.waiting} 排队 · ${gw.toolsParked} 工具挂起`;
+    const active = gw.active || [];
     setHtml(
       $("activeReqList"),
       active.length === 0
-        ? `<div class="muted-sm" style="padding:6px 2px">当前无正在转发的在途请求</div>`
+        ? `<div class="muted-sm" style="padding:4px 2px">当前无正在转发的在途请求</div>`
         : active
             .slice(0, 12)
             .map(
@@ -625,6 +797,37 @@
             )
             .join("")
     );
+
+    const recentReqs = gw.recentLedger?.recent || [];
+    setHtml(
+      $("drawerRecentReqList"),
+      recentReqs.length === 0
+        ? `<div class="muted-sm" style="padding:4px 2px">暂无近期已完成请求记录</div>`
+        : recentReqs
+            .slice(0, 15)
+            .map((r) => {
+              const stCls = r.failed ? "pill-bad" : r.canceled ? "pill-neutral" : "pill-good";
+              const stTxt = r.status ? String(r.status) : r.failed ? "ERR" : "OK";
+              const dur = r.ms > 0 ? `${(r.ms / 1000).toFixed(1)}s` : "--";
+              const ttft = r.ttftMs > 0 ? `TTFT ${r.ttftMs}ms · ` : "";
+              return `
+              <div class="req-item">
+                <div class="req-model" title="${esc(r.error || r.provider + "/" + r.model)}"><span class="pill ${stCls} mono" style="margin-right:6px">${stTxt}</span>${esc(r.model || r.provider)}${r.account ? ` <span class="muted-sm">· ${esc(r.account)}</span>` : ""}</div>
+                <div class="mono muted-sm">${ttft}${dur}</div>
+              </div>`;
+            })
+            .join("")
+    );
+  }
+
+  function renderActiveDrawerTab(snap) {
+    const t = state.drawerTab;
+    if (t === "service") renderMagpieService(snap);
+    else if (t === "net") renderDrawerNet(snap);
+    else if (t === "infra") renderDrawerInfra(snap);
+    else if (t === "agy") renderAgyHygiene(snap);
+    else if (t === "procs") renderTopProcesses(snap);
+    else if (t === "agent" && Date.now() - state.lastAgentFetchAt > 4000) loadAgentPreview();
   }
 
   function renderQuotasSection(snap) {
@@ -811,10 +1014,9 @@
       treeTabBtn.textContent = agy.sessionCount > 0 ? `活跃会话与子进程树 (${agy.sessionCount})` : "活跃会话与子进程树";
     }
 
-    // Render all 3 sub-tab panels
+    // Render active + leaderboard tabs on main view (storage/pool hygiene moved to Drawer)
     renderAgyTreeTable(agy);
     renderLeaderboardTable(agy);
-    renderAgyHygiene(snap);
   }
 
   function renderAgyTreeTable(agy) {
@@ -1011,7 +1213,7 @@
 
     const tbody = $("topProcTbody");
     if (list.length === 0) {
-      setHtml(tbody, `<tr><td colspan="12"><div class="empty-state"><strong>没有匹配的进程</strong></div></td></tr>`);
+      setHtml(tbody, `<tr><td colspan="11"><div class="empty-state"><strong>没有匹配的进程</strong></div></td></tr>`);
       return;
     }
 
@@ -1034,7 +1236,6 @@
           <td class="num mono"><strong>${fmtBytes(p.rssBytes, 1)}</strong></td>
           <td class="num mono muted-sm">${p.pssBytes != null ? fmtBytes(p.pssBytes, 1) : "--"}</td>
           <td class="num mono">${p.cpuPct.toFixed(1)}%</td>
-          <td class="num mono muted-sm">${p.threads}</td>
           <td class="num mono muted-sm">${p.fdCount != null ? p.fdCount : "--"}</td>
           <td class="num mono muted-sm">${fmtDuration(p.uptimeSec)}</td>
           <td><div class="cmd-cell" title="${esc(p.cmdline)}">${esc(p.cmdline)}</div></td>
@@ -1046,11 +1247,95 @@
 
   function syncAgyTabVisibility() {
     const t = state.agyModuleTab;
-    $("agyTabTree").classList.toggle("hidden", t !== "tree");
-    $("agyTabLeaderboard").classList.toggle("hidden", t !== "leaderboard");
-    $("agyTabHygiene").classList.toggle("hidden", t !== "hygiene");
-    $("agyFilterBar").classList.toggle("hidden", t !== "tree");
-    $("leaderboardSortSeg").classList.toggle("hidden", t !== "leaderboard");
+    $("agyTabTree")?.classList.toggle("hidden", t !== "tree");
+    $("agyTabLeaderboard")?.classList.toggle("hidden", t !== "leaderboard");
+    $("agyFilterBar")?.classList.toggle("hidden", t !== "tree");
+    $("leaderboardSortSeg")?.classList.toggle("hidden", t !== "leaderboard");
+  }
+
+  // ---- Slide-Over Detail Drawer & Agent JSON Preview ----
+  const DRAWER_TITLES = {
+    service: "Magpie 服务、路由与模型明细",
+    net: "网络、TCP 连接与句柄配额 (FD/PTY)",
+    infra: "磁盘空间、Cgroup 与宿主机规格",
+    agy: "agy 存储卫生与运行池参数",
+    procs: "全量进程资源排行 (Top 40)",
+    agent: "AI Agent / 模型棱镜接入",
+  };
+
+  function syncDrawerTabs() {
+    const t = state.drawerTab;
+    const titleEl = $("drawerTitle");
+    if (titleEl) titleEl.textContent = DRAWER_TITLES[t] || "系统与服务详情";
+    $("drawerTabs")
+      ?.querySelectorAll("button[data-dtab]")
+      .forEach((b) => b.classList.toggle("active", b.dataset.dtab === t));
+    ["service", "net", "infra", "agy", "procs", "agent"].forEach((id) => {
+      $(`dpanel-${id}`)?.classList.toggle("hidden", id !== t);
+    });
+  }
+
+  function openDrawer(tab = "service") {
+    state.drawerTab = DRAWER_TITLES[tab] ? tab : "service";
+    state.drawerOpen = true;
+    $("drawerBackdrop")?.classList.remove("hidden");
+    $("detailDrawer")?.classList.remove("hidden");
+    syncDrawerTabs();
+    if (state.snapshot) renderActiveDrawerTab(state.snapshot);
+    if (state.drawerTab === "agent") loadAgentPreview();
+  }
+
+  function closeDrawer() {
+    state.drawerOpen = false;
+    $("drawerBackdrop")?.classList.add("hidden");
+    $("detailDrawer")?.classList.add("hidden");
+  }
+
+  async function loadAgentPreview() {
+    const el = $("agentJsonPreview");
+    if (!el) return;
+    state.lastAgentFetchAt = Date.now();
+    try {
+      const headers = {};
+      if (window.__KEY__) headers["x-mon-key"] = window.__KEY__;
+      const ep = state.agentScope === "diagnose" ? `api/agent/diagnose?safePct=${state.safePct}` : `api/agent/telemetry?scope=${encodeURIComponent(state.agentScope)}`;
+      const res = await fetch(ep, { headers, cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const text = JSON.stringify(json, null, 2);
+      state.agentJsonText = text;
+      el.textContent = text;
+    } catch (err) {
+      el.textContent = `加载失败: ${err.message}`;
+    }
+  }
+
+  async function copyTextWithFeedback(btn, text, okLabel = "已复制 ✓") {
+    if (!btn || !text) return;
+    const orig = btn.textContent;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      btn.textContent = okLabel;
+      setTimeout(() => {
+        btn.textContent = orig;
+      }, 1500);
+    } catch {
+      btn.textContent = "复制受限，请手动选中";
+      setTimeout(() => {
+        btn.textContent = orig;
+      }, 1800);
+    }
   }
 
   // ---- Real-Time SSE Streaming (with automatic polling fallback) ----
@@ -1395,6 +1680,55 @@
     btn.classList.add("active");
     state.procSort = btn.dataset.sort;
     if (state.snapshot) renderTopProcesses(state.snapshot);
+  });
+
+  // Drawer open/close/tab/agent wiring
+  document.addEventListener("click", (e) => {
+    const opener = e.target.closest("[data-open-drawer]");
+    if (opener) {
+      openDrawer(opener.dataset.openDrawer || "service");
+    }
+  });
+  $("btnCloseDrawer")?.addEventListener("click", closeDrawer);
+  $("drawerBackdrop")?.addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.drawerOpen) closeDrawer();
+  });
+  $("drawerTabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-dtab]");
+    if (!btn) return;
+    state.drawerTab = btn.dataset.dtab;
+    syncDrawerTabs();
+    if (state.snapshot) renderActiveDrawerTab(state.snapshot);
+    if (state.drawerTab === "agent") loadAgentPreview();
+  });
+  $("agentScopeSeg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-ascope]");
+    if (!btn) return;
+    $("agentScopeSeg").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.agentScope = btn.dataset.ascope;
+    loadAgentPreview();
+  });
+  $("btnCopyAgentJson")?.addEventListener("click", () => {
+    copyTextWithFeedback($("btnCopyAgentJson"), state.agentJsonText || $("agentJsonPreview")?.textContent || "");
+  });
+  $("btnCopyMcpCfg")?.addEventListener("click", () => {
+    const origin = location.origin && location.origin !== "null" ? location.origin : "https://<your-magpie-host>";
+    const cfg = JSON.stringify(
+      {
+        mcpServers: {
+          "magpie-monitor": {
+            type: "http",
+            url: `${origin}/mcp/magpie/tools/magpie-monitor`,
+            headers: { Authorization: "Bearer <MAGPIE_GATEWAY_KEY>" },
+          },
+        },
+      },
+      null,
+      2
+    );
+    copyTextWithFeedback($("btnCopyMcpCfg"), cfg);
   });
 
   document.addEventListener("visibilitychange", () => {

@@ -2,14 +2,18 @@
 
 零依赖、纯只读的 **Magpie 侧边栏独立监控页面插件**，支持 **物理机、虚拟机、Docker 与 K8s 容器**。界面采用清晰的四层可观测性结构：
 
-1. **服务器与容器基础总览**：自动识别容器 Cgroup v2/v1 限额（WorkingSet / Anon / Page Cache / 峰值 / OOMKill / CPU 限流）或物理机/虚拟机内存与 Load；提供实时趋势曲线、网卡 Rx/Tx 吞吐、TCP 连接状态分布（含 `CLOSE_WAIT` 预警）、FD / PTY / PIDs 配额及磁盘空间监控。
-2. **Magpie 服务运行与按账号额度**：聚合 `magpie` 主进程、`bun` 插件宿主、监控插件自身开销、今日请求/Prompt 缓存命中率、`/v1/magpie/concurrency` 在途请求与排队通道；并通过 `/v1/magpie/quotas?kept=1` 只读展示全部供应商的**按账号维度额度卡片**（剩余百分比、重置倒计时、余额与异常告警，零额外上游请求）。
+1. **核心运行水位（默认主视口）**：4 张聚焦 KPI 卡（容器/主机内存水位、CPU 与负载、网络吞吐与活跃连接、Magpie 网关实时）+ 双实时趋势曲线；
+2. **Magpie 服务运行与按账号额度**：紧凑服务状态条（版本、`magpie` / `magpie-bun` 占用、启用账号数、今日请求/缓存命中/TTFT）+ 全宽**按账号维度额度卡片**（读取 `/v1/magpie/quotas?kept=1` 缓存，零额外上游请求）；
 3. **专项子进程模块 · Antigravity (`agy`)**：
-   - **并发容量估算器**：基于当前安全水位（默认 85%，页面可交互切换 80/85/90% 及手动模拟单会话内存）与实测单会话均值 / P90 内存，结合 PTY 与 PIDs 槽位上限，实时给出「还能再开几个并发」与「理论总承载上限」；
+   - **并发容量估算器**：基于当前安全水位（默认 85%，可交互切换 80/85/90% 及手动模拟单会话内存）与实测单会话均值 / P90 内存，结合 PTY 与 PIDs 槽位上限，实时给出「还能再开几个并发」与「理论总承载上限」；
    - **活跃会话与子进程树剖析**：按 `tui-helper (PTY) → agy (+ mcp-helper / language_server)` 递归归组，展开查看每个子进程的实时 RSS / PSS / CPU% / FD / PTY 与脱敏命令行；
-   - **历史长会话内存增长榜单**：合并统计运行中与近期已结束会话（最多保留 200 条纯内存记录），支持按**内存增长量 (`+MiB`) / 峰值内存 / 持续时长**排序，直观定位缓慢内存泄漏；
-   - **存储与运行池卫生**：监控 `/tmp/agy-*` 临时工作目录残留、`magpie-agy-tui/accounts` 账号与会话目录体积、`usage.jsonl` 大小及池上限参数。
-4. **全量进程资源排行 (Top 40)**：支持关键词搜索、角色过滤与按内存 / CPU / FD 排序，兜底观测所有其他进程。
+   - **历史长会话内存增长榜单**：合并统计运行中与近期已结束会话，支持按**内存增长量 (`+MiB`) / 峰值内存 / 持续时长**排序，直观定位缓慢内存泄漏；
+4. **按需展开的右侧实时详情抽屉（渐进式披露）**：TCP 12 态与 FD/PTY/PIDs 句柄配额、磁盘挂载与 Cgroup 细项、Magpie 服务全量明细（已装插件、Top 模型用量、最近 20 条路由请求与 TTFT）、`agy` 存储与池参数、全量 Top 40 进程排行以及 AI Agent 接入指南全部默认收起于底部胶囊栏（出现异常自动亮预警红/黄点），点击即滑出实时同步抽屉，关闭时不产生多余 DOM 渲染。
+
+## AI Agent / 外部平台接入（权限跟随 Magpie 主进程）
+
+- **方式一（推荐 · 原生 MCP 工具）**：插件向 Magpie 注册了两个纯只读工具 `telemetry`（支持 `scope=summary|service|agy|infra|quotas|processes|full`）与 `diagnose`（输出健康评分 0-100、异常列表、并发余量与运维建议）。Magpie 自动将其暴露在 `/mcp/magpie/tools/magpie-monitor`（Streamable HTTP），**100% 复用 Magpie 主进程的 Gateway Key 鉴权、IP 白名单与插件开关**，无需开放额外端口；
+- **方式二（只读 REST JSON API）**：`GET /api/agent/telemetry?scope=summary`、`GET /api/agent/diagnose`、`GET /api/stream?interval=2000`，支持 `Authorization: Bearer <Magpie Gateway Key>`（完整或只读 Key 均可，由插件实时向本机 Magpie `/v1/magpie/limit` 校验，严格拒绝受限/禁用 Key）。
 
 ## 安全与低开销保障
 

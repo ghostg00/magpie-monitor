@@ -1,6 +1,6 @@
 {
   "name": "magpie-monitor",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Magpie 监控插件：只读监控当前服务器/容器（物理机、虚拟机、Docker 或 K8s Pod）的 CPU、内存、网络、TCP 连接、FD/PTY 与磁盘，深度剖析 agy-tui / agy-cli 子进程树与单会话内存，实时估算可承载并发数，并汇总 Magpie 运行指标。",
   "type": "module",
   "main": "./index.mjs",
