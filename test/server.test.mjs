@@ -20,6 +20,23 @@ test("HTTP server enforces loopback host, read-only methods, x-mon-key auth, CSP
         lanes: [],
         keyLanes: [],
         today: { requests: 120, failed: 1, retried: 2, inputTokens: 500000, outputTokens: 80000, cacheReadTokens: 400000, cacheWriteTokens: 50000, cacheHitPct: 42.1, costUsd: 0, outputTps: 68.4 },
+        quotas: [
+          {
+            provider: "agy-tui",
+            name: "Antigravity (agy TUI)",
+            kind: "subscription",
+            plan: "Pro",
+            user: "demo@example.com",
+            alias: "",
+            from: "",
+            balance: "",
+            error: "",
+            asOf: new Date().toISOString(),
+            lastServedAt: new Date().toISOString(),
+            minRemaining: 62,
+            windows: [{ name: "5h", used: 38, remaining: 62, unlimited: false, resetsAt: new Date(Date.now() + 3600_000).toISOString(), display: "", text: false, pool: "", balance: null, unit: "" }],
+          },
+        ],
       }),
       readAgyStorage: () => ({
         tmpDir: "/tmp",
@@ -67,6 +84,8 @@ test("HTTP server enforces loopback host, read-only methods, x-mon-key auth, CSP
     assert.ok(snapBody.snapshot);
     assert.ok(snapBody.snapshot.capacity);
     assert.equal(snapBody.snapshot.gateway.requests, 2);
+    assert.equal(snapBody.snapshot.gateway.quotas.length, 1);
+    assert.equal(snapBody.snapshot.gateway.quotas[0].provider, "agy-tui");
     assert.ok(Array.isArray(snapBody.history));
 
     // 5. Index HTML injects __INIT__ & __KEY__ and sets Magpie/Wails-compatible CSP

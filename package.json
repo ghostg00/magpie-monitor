@@ -34,6 +34,11 @@
     "metrics"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ghostg00/magpie-monitor.git"
+  },
+  "homepage": "https://github.com/ghostg00/magpie-monitor",
   "magpie": {
     "name": "Magpie Monitor",
     "summary": {

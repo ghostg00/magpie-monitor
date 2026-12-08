@@ -49,13 +49,21 @@ test("groups agy-tui subtrees accurately, tracks lifetime peak/growth, and calib
     .filter((p) => p.pid !== 200 && p.pid !== 201)
     .map((p) => (p.pid === 101 ? { ...p, rssBytes: 610 * MiB } : p));
 
-  const res2 = analyzeProcesses(procs2, { selfPid: 999, tracker, nowMs: 1_010_000 });
+  const res2 = analyzeProcesses(procs2, { selfPid: 999, tracker, nowMs: 1_060_000 });
   assert.equal(res2.agy.sessionCount, 1);
   assert.equal(res2.agy.completedObservedCount, 1);
   const s1After = res2.agy.sessions[0];
   assert.equal(s1After.totalRssBytes, 800 * MiB);
   assert.equal(s1After.peakRssBytes, 800 * MiB);
   assert.equal(s1After.growthBytes, 100 * MiB);
+  // Leaderboard includes both active growing session and completed session, sorted by growth descending
+  assert.equal(res2.agy.leaderboard.length, 2);
+  assert.equal(res2.agy.leaderboard[0].rootPid, 100);
+  assert.equal(res2.agy.leaderboard[0].alive, true);
+  assert.equal(res2.agy.leaderboard[0].growthBytes, 100 * MiB);
+  assert.ok(res2.agy.leaderboard[0].growthRateBytesPerMin > 0);
+  assert.equal(res2.agy.leaderboard[1].rootPid, 200);
+  assert.equal(res2.agy.leaderboard[1].alive, false);
 
   // Estimate concurrency on a 20GiB Pod (85% safe limit = 17GiB)
   const cap = estimateConcurrency({

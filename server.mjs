@@ -232,7 +232,7 @@ export class TelemetryCollector {
     const agyStorage = this.gatewayClient.readAgyStorage({ nowMs });
     const gateway = includeGateway
       ? await this.gatewayClient.readRuntime({ nowMs, includeUsage: detailed })
-      : this.lastSnapshot?.gateway || { reachable: false, requests: 0, waiting: 0, toolsParked: 0, active: [], lanes: [], keyLanes: [], today: null };
+      : this.lastSnapshot?.gateway || { reachable: false, requests: 0, waiting: 0, toolsParked: 0, active: [], lanes: [], keyLanes: [], today: null, quotas: [] };
 
     const capacity = estimateConcurrency({
       cgroup: sys.cgroup,
