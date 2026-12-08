@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Magpie 监控</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Sticky Telemetry Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 100 100" width="26" height="26">
+              <rect x="4" y="4" width="92" height="92" rx="22" fill="#0f172a"/>
+              <rect x="8" y="8" width="84" height="84" rx="18" fill="none" stroke="#334155" stroke-width="2.5"/>
+              <polyline points="16,58 31,58 40,32 50,70 60,40 68,58 82,58" fill="none" stroke="#38bdf8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="82" cy="58" r="5.5" fill="#34d399"/>
+            </svg>
+          </span>
+          <div>
+            <div class="brand-title-row">
+              <h1>Magpie 监控</h1>
+              <span id="healthBadge" class="pill pill-good"><span class="pulse-dot"></span><span>健康</span></span>
+            </div>
+            <div id="metaChips" class="meta-chips">加载运行环境信息…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="seg" role="group" aria-label="刷新频率">
+          <button type="button" class="seg-btn" data-interval="2000">2s</button>
+          <button type="button" class="seg-btn active" data-interval="5000">5s</button>
+          <button type="button" class="seg-btn" data-interval="10000">10s</button>
+          <button type="button" class="seg-btn" data-interval="0">暂停</button>
+        </div>
+        <button type="button" id="btnRefresh" class="icon-btn" title="立即刷新">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+        <button type="button" id="btnTheme" class="icon-btn" title="切换深浅色主题">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dynamic Alerts Banner -->
+    <section id="alertStrip" class="alert-strip hidden" aria-live="polite"></section>
+
+    <!-- Row 1: 4 Hero KPI Cards -->
+    <section class="hero-grid">
+      <!-- KPI 1: Memory & Allocation Breakdown -->
+      <article class="card kpi-card">
+        <div class="card-head">
+          <span id="memCardTitle" class="card-title">内存水位</span>
+          <span id="memPctBadge" class="pill pill-info mono">0%</span>
+        </div>
+        <div class="kpi-main">
+          <span id="memUsedBig" class="kpi-num mono">--</span>
+          <span id="memLimitSub" class="kpi-unit mono">/ --</span>
+        </div>
+        <div class="stack-bar" id="memStackBar" title="内存构成分解">
+          <div class="seg-agy" style="width:0%"></div>
+          <div class="seg-core" style="width:0%"></div>
+          <div class="seg-other" style="width:0%"></div>
+          <div class="seg-cache" style="width:0%"></div>
+        </div>
+        <div class="legend-row" id="memLegend"></div>
+        <div class="kpi-foot" id="memFoot"></div>
+      </article>
+
+      <!-- KPI 2: Concurrency Capacity Estimator (Featured) -->
+      <article class="card kpi-card kpi-featured">
+        <div class="card-head">
+          <span class="card-title">并发容量预估</span>
+          <span id="estCalibBadge" class="pill pill-violet">校准中</span>
+        </div>
+        <div class="kpi-main">
+          <span class="kpi-prefix">还能再开</span>
+          <span id="estAddBig" class="kpi-num mono accent-cyan">--</span>
+          <span id="estAddRange" class="kpi-unit mono">个并发</span>
+        </div>
+        <div class="est-sub" id="estTotalLine">理论总承载 -- 个会话</div>
+        <div class="est-controls">
+          <div class="est-ctrl-group">
+            <span class="ctrl-label">安全水位</span>
+            <div class="mini-seg" id="safePctSeg">
+              <button type="button" data-safe="80">80%</button>
+              <button type="button" data-safe="85" class="active">85%</button>
+              <button type="button" data-safe="90">90%</button>
+            </div>
+          </div>
+          <div class="est-ctrl-group">
+            <span class="ctrl-label">单会话基准</span>
+            <div class="mini-seg" id="perSessSeg">
+              <button type="button" data-mb="0" class="active">自动</button>
+              <button type="button" data-mb="256">256M</button>
+              <button type="button" data-mb="512">512M</button>
+              <button type="button" data-mb="1024">1G</button>
+            </div>
+          </div>
+        </div>
+        <div class="est-formula mono" id="estFormula">--</div>
+      </article>
+
+      <!-- KPI 3: CPU & Host Load -->
+      <article class="card kpi-card">
+        <div class="card-head">
+          <span id="cpuCardTitle" class="card-title">CPU 与负载</span>
+          <span id="cpuThrottleBadge" class="pill pill-neutral mono">无限流</span>
+        </div>
+        <div class="kpi-main">
+          <span id="cpuPctBig" class="kpi-num mono">--</span>
+          <span id="cpuCoresSub" class="kpi-unit mono">-- 核</span>
+        </div>
+        <div id="cpuSpark" class="spark-wrap"></div>
+        <div class="kpi-foot" id="cpuFoot"></div>
+      </article>
+
+      <!-- KPI 4: agy Sessions & Gateway Concurrency -->
+      <article class="card kpi-card">
+        <div class="card-head">
+          <span class="card-title">agy 子会话与进程</span>
+          <span id="agyRatioBadge" class="pill pill-violet mono">0 进程/会话</span>
+        </div>
+        <div class="kpi-main">
+          <span id="agySessBig" class="kpi-num mono accent-violet">0</span>
+          <span id="agyProcSub" class="kpi-unit mono">会话 · 0 子进程</span>
+        </div>
+        <div class="status-pills" id="agyStatusPills"></div>
+        <div class="kpi-foot" id="agyFoot"></div>
+      </article>
+    </section>
+
+    <!-- Row 2: Live Trend Charts -->
+    <section class="charts-grid">
+      <article class="card chart-card">
+        <div class="card-head">
+          <div>
+            <span class="card-title">内存水位与 agy 会话趋势</span>
+            <span class="card-sub">实测内存 (WorkingSet) · agy 进程群 · 安全阈值线</span>
+          </div>
+          <div class="chart-legend">
+            <span class="lg-item"><i class="dot dot-cyan"></i>总内存</span>
+            <span class="lg-item"><i class="dot dot-violet"></i>agy 内存</span>
+            <span class="lg-item"><i class="dot dot-amber"></i>安全线</span>
+          </div>
+        </div>
+        <div class="chart-stage" id="memChartStage"></div>
+      </article>
+
+      <article class="card chart-card">
+        <div class="card-head">
+          <div>
+            <span class="card-title" id="rightChartTitle">CPU 与系统负载趋势</span>
+            <span class="card-sub" id="rightChartSub">实时采样 · 内存环形缓冲（不落盘）</span>
+          </div>
+          <div class="mini-seg" id="rightChartTabs">
+            <button type="button" data-tab="cpu" class="active">CPU</button>
+            <button type="button" data-tab="net">网络</button>
+            <button type="button" data-tab="tcp">连接</button>
+          </div>
+        </div>
+        <div class="chart-stage" id="rightChartStage"></div>
+      </article>
+    </section>
+
+    <!-- Row 3: Deep agy-tui / agy-cli Session & Process Tree Profiler -->
+    <section class="card section-card">
+      <div class="section-head">
+        <div>
+          <div class="section-title-row">
+            <h2>agy 会话与子进程树剖析</h2>
+            <span class="pill pill-info">回答：1 个会话开几个进程、单会话与长会话占多少内存</span>
+          </div>
+          <p class="section-desc">
+            agy-tui 会为每个并发/热备会话拉起独立的 <code class="inline-code">tui-helper (PTY) → agy (+ mcp-helper)</code> 子进程树（内置热备上限 3、工具挂起上限 32）；点击任意行可展开查看每个子进程的实时内存与命令行。
+          </p>
+        </div>
+        <div class="filter-bar" id="agyFilterBar">
+          <button type="button" class="chip active" data-filter="all">全部</button>
+          <button type="button" class="chip" data-filter="active">活跃</button>
+          <button type="button" class="chip" data-filter="tools">含工具(MCP)</button>
+          <button type="button" class="chip" data-filter="long">长会话(≥5m)</button>
+          <button type="button" class="chip" data-filter="spare">热备/空闲</button>
+          <button type="button" class="chip" data-filter="issue">异常(僵尸/孤儿)</button>
+        </div>
+      </div>
+
+      <!-- Per-session Memory Profile Strip -->
+      <div class="profile-strip" id="sessionProfileStrip"></div>
+
+      <!-- Expandable Session Tree Table -->
+      <div class="table-wrap">
+        <table class="data-table" id="agySessionTable">
+          <thead>
+            <tr>
+              <th>状态 / 模式</th>
+              <th>根 PID / agy PID</th>
+              <th class="num">子进程数</th>
+              <th class="num">实时内存 (RSS / PSS)</th>
+              <th class="num">生命周期峰值 & 增量</th>
+              <th class="num">CPU%</th>
+              <th class="num">FD / PTY</th>
+              <th class="num">已运行</th>
+              <th>会话目录 / 模型线索</th>
+            </tr>
+          </thead>
+          <tbody id="agySessionTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Row 4: 3-Column Operational Panels -->
+    <section class="ops-grid">
+      <!-- Panel 1: Magpie Runtime & Active Requests -->
+      <article class="card ops-card">
+        <div class="card-head">
+          <span class="card-title">Magpie 网关运行指标</span>
+          <span id="gwReachBadge" class="pill pill-neutral">连接中</span>
+        </div>
+        <div id="coreProcList" class="kv-stack"></div>
+        <div class="divider"></div>
+        <div class="sub-label">今日业务与缓存</div>
+        <div id="todayUsageGrid" class="mini-grid"></div>
+        <div class="divider"></div>
+        <div class="sub-label-row">
+          <span class="sub-label">当前在途请求 & 通道</span>
+          <span id="gwInflightSummary" class="mono muted-sm">0 在途</span>
+        </div>
+        <div id="activeReqList" class="compact-list"></div>
+      </article>
+
+      <!-- Panel 2: Network, TCP Connections & FD/PTY Quotas -->
+      <article class="card ops-card">
+        <div class="card-head">
+          <span class="card-title">网络、连接数与句柄配额</span>
+          <span id="tcpTotalBadge" class="pill pill-info mono">0 TCP</span>
+        </div>
+        <div class="net-rates">
+          <div class="net-box">
+            <span class="net-dir down">↓ 入站 (Rx)</span>
+            <strong id="netRxRate" class="mono">--</strong>
+            <span id="netRxTotal" class="muted-sm mono">累计 --</span>
+          </div>
+          <div class="net-box">
+            <span class="net-dir up">↑ 出站 (Tx)</span>
+            <strong id="netTxRate" class="mono">--</strong>
+            <span id="netTxTotal" class="muted-sm mono">累计 --</span>
+          </div>
+        </div>
+        <div class="sub-label">TCP 连接状态分布</div>
+        <div id="tcpStateGrid" class="tcp-grid"></div>
+        <div id="tcpBreakdown" class="kv-inline"></div>
+        <div class="divider"></div>
+        <div class="sub-label">系统句柄 / PTY / PIDs 余量</div>
+        <div id="quotaBars" class="meter-stack"></div>
+      </article>
+
+      <!-- Panel 3: Disks & agy Temp/State Hygiene -->
+      <article class="card ops-card">
+        <div class="card-head">
+          <span class="card-title">磁盘空间与 agy 会话存储</span>
+          <span id="tmpDirBadge" class="pill pill-neutral mono">0 临时目录</span>
+        </div>
+        <div id="diskMeters" class="meter-stack"></div>
+        <div class="divider"></div>
+        <div class="sub-label">agy-tui 状态与临时目录卫生</div>
+        <div id="agyStorageList" class="kv-stack"></div>
+        <div class="divider"></div>
+        <div class="sub-label">宿主物理机参考</div>
+        <div id="hostInfoList" class="kv-stack"></div>
+      </article>
+    </section>
+
+    <!-- Row 5: Full Top Processes Table -->
+    <section class="card section-card">
+      <div class="section-head">
+        <div>
+          <div class="section-title-row">
+            <h2>进程资源排行 (Top 40)</h2>
+            <span id="procTotalBadge" class="pill pill-neutral mono">0 进程</span>
+          </div>
+        </div>
+        <div class="proc-controls">
+          <input id="procSearch" class="search-input" type="search" placeholder="搜索进程名 / PID / 命令…">
+          <div class="mini-seg" id="procRoleSeg">
+            <button type="button" data-role="all" class="active">全部</button>
+            <button type="button" data-role="agy">agy</button>
+            <button type="button" data-role="core">Magpie核心</button>
+          </div>
+          <div class="mini-seg" id="procSortSeg">
+            <button type="button" data-sort="rss" class="active">按内存</button>
+            <button type="button" data-sort="cpu">按CPU</button>
+            <button type="button" data-sort="fd">按FD</button>
+          </div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table compact">
+          <thead>
+            <tr>
+              <th class="num">PID</th>
+              <th class="num">PPID</th>
+              <th>角色</th>
+              <th>进程名</th>
+              <th class="num">状态</th>
+              <th class="num">RSS</th>
+              <th class="num">PSS</th>
+              <th class="num">CPU%</th>
+              <th class="num">线程</th>
+              <th class="num">FD</th>
+              <th class="num">已运行</th>
+              <th>命令行（已脱敏）</th>
+            </tr>
+          </thead>
+          <tbody id="topProcTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span id="footerStatus">只读采集 · 零请求链路侵入 · 切走页面自动暂停高频刷新</span>
+      <span id="footerBuild" class="mono"></span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
