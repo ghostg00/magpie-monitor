@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { TelemetryCollector, createMonitorApp } from "../server.mjs";
+import { TelemetryCollector, bindWithTakeover, createMonitorApp } from "../server.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -215,5 +215,61 @@ test("SSE /api/stream enforces auth, emits init + incremental tick events, and s
     assert.equal(hasActiveStreams(), false, "SSE hub must stop when last client disconnects");
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("bindWithTakeover seamlessly takes over port after old plugin-host exits during recycle", async () => {
+  const mkCollector = () =>
+    new TelemetryCollector({
+      gatewayClient: {
+        readRuntime: async () => ({ reachable: false, gatewayUrl: "http://127.0.0.1:3425" }),
+        readTodayUsage: async () => null,
+      },
+    });
+
+  // 1. Simulate the older Magpie plugin-host holding the port while draining.
+  const oldApp = createMonitorApp({ collector: mkCollector() });
+  await new Promise((resolve) => oldApp.server.listen(0, "127.0.0.1", resolve));
+  const port = oldApp.server.address().port;
+  oldApp.setBoundPort(port);
+
+  let takeoverBoundPort = null;
+  let takeoverHandle = null;
+  try {
+    // 2. New plugin-host starts while old host still listens -> hits EADDRINUSE + reuseCheck, enters takeover mode.
+    takeoverHandle = await bindWithTakeover({
+      createApp: () => createMonitorApp({ collector: mkCollector() }),
+      port,
+      retryIntervalMs: 40,
+      onBound: (p) => {
+        takeoverBoundPort = p;
+      },
+    });
+    assert.equal(takeoverHandle.port, port);
+    assert.equal(takeoverHandle.takingOver, true);
+    assert.equal(takeoverBoundPort, null);
+
+    // 3. Old plugin-host finishes draining and exits, releasing the port.
+    await new Promise((resolve) => oldApp.server.close(resolve));
+
+    // 4. New plugin-host automatically binds the port within a few ticks.
+    const deadline = Date.now() + 2500;
+    while (takeoverBoundPort === null && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(takeoverBoundPort, port, "new plugin-host must take over the port after old host exits");
+
+    const pingRes = await fetch(`http://127.0.0.1:${port}/api/ping`);
+    assert.equal(pingRes.status, 200);
+    const ping = await pingRes.json();
+    assert.equal(ping.service, "magpie-monitor");
+    assert.equal(ping.ok, true);
+  } finally {
+    if (oldApp.server.listening) {
+      await new Promise((resolve) => oldApp.server.close(resolve));
+    }
+    if (takeoverHandle) {
+      await takeoverHandle.stop();
+    }
   }
 });

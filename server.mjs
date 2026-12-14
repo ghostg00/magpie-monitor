@@ -770,6 +770,100 @@ async function reuseExistingServer(port) {
   }
 }
 
+async function tryListenOnce(server, port) {
+  return await new Promise((resolve, reject) => {
+    const onErr = (err) => {
+      server.removeListener("listening", onListen);
+      reject(err);
+    };
+    const onListen = () => {
+      server.removeListener("error", onErr);
+      const addr = server.address();
+      const p = typeof addr === "object" && addr ? addr.port : port;
+      resolve(p);
+    };
+    server.once("error", onErr);
+    server.once("listening", onListen);
+    server.listen(port, "127.0.0.1");
+  });
+}
+
+/**
+ * Bind 127.0.0.1:<port> with automatic takeover when an older Magpie plugin-host
+ * is draining during memory recycling (`EADDRINUSE` + healthy existing `/api/ping`).
+ * Once the older host exits and releases the port, the new host binds it within
+ * `retryIntervalMs` so the monitor page never gets stuck on 502.
+ */
+export async function bindWithTakeover({
+  createApp,
+  port,
+  reuseCheck = reuseExistingServer,
+  onBound,
+  retryIntervalMs = 2000,
+}) {
+  let activeApp = null;
+  let takeoverTimer = null;
+  let stopped = false;
+
+  const stop = async () => {
+    stopped = true;
+    if (takeoverTimer) {
+      clearInterval(takeoverTimer);
+      takeoverTimer = null;
+    }
+    if (activeApp?.server?.listening) {
+      activeApp.closeStreams?.();
+      await new Promise((resolve) => activeApp.server.close(resolve));
+    }
+  };
+
+  const attemptBind = async () => {
+    const app = createApp();
+    try {
+      const boundPort = await tryListenOnce(app.server, port);
+      app.setBoundPort?.(boundPort);
+      activeApp = app;
+      onBound?.(boundPort, app);
+      return { ok: true, port: boundPort, app };
+    } catch (err) {
+      try {
+        app.closeStreams?.();
+        app.server?.close?.();
+      } catch {}
+      return { ok: false, err };
+    }
+  };
+
+  const first = await attemptBind();
+  if (first.ok) {
+    return { port: first.port, takingOver: false, stop };
+  }
+
+  if (first.err && first.err.code === "EADDRINUSE" && port > 0 && (await reuseCheck(port))) {
+    let busy = false;
+    takeoverTimer = setInterval(async () => {
+      if (stopped || busy || activeApp?.server?.listening) return;
+      busy = true;
+      try {
+        if (await reuseCheck(port)) return;
+        const res = await attemptBind();
+        if (res.ok && takeoverTimer) {
+          clearInterval(takeoverTimer);
+          takeoverTimer = null;
+        }
+      } catch {
+        // Keep watching until the draining host releases the port.
+      } finally {
+        busy = false;
+      }
+    }, retryIntervalMs);
+    takeoverTimer.unref?.();
+    return { port, takingOver: true, stop };
+  }
+
+  throw first.err;
+}
+
 export async function startServer(options = {}) {
   if (runningPromise) return runningPromise;
 
@@ -800,35 +894,25 @@ export async function startServer(options = {}) {
     await new Promise((r) => setTimeout(r, 250));
     await collector.sample({ detailed: true, recordHistory: true, includeGateway: true });
 
-    const { server, setBoundPort, hasActiveStreams } = createMonitorApp({ collector });
-
-    const actualPort = await new Promise((resolve, reject) => {
-      server.once("error", async (err) => {
-        if (err && err.code === "EADDRINUSE" && port > 0) {
-          if (await reuseExistingServer(port)) {
-            return resolve(port);
-          }
-        }
-        reject(err);
-      });
-      server.listen(port, "127.0.0.1", () => {
-        const addr = server.address();
-        const p = typeof addr === "object" && addr ? addr.port : port;
-        setBoundPort(p);
-        resolve(p);
-      });
-    });
-
-    // Gentle background ring-buffer sampler (skips if an SSE stream or recent poll already sampled)
-    if (server.listening) {
-      const timer = setInterval(() => {
+    let samplerTimer = null;
+    const startBackgroundSampler = (hasActiveStreams) => {
+      if (samplerTimer) return;
+      samplerTimer = setInterval(() => {
         if (hasActiveStreams()) return;
         const nowMs = Date.now();
         if (nowMs - collector.lastFullAtMs < sampleIntervalSec * 700) return;
         collector.sample({ detailed: false, recordHistory: true, includeGateway: true }).catch(() => {});
       }, sampleIntervalSec * 1000);
-      timer.unref?.();
-    }
+      samplerTimer.unref?.();
+    };
+
+    const { port: actualPort } = await bindWithTakeover({
+      createApp: () => createMonitorApp({ collector }),
+      port,
+      onBound: (_boundPort, app) => {
+        startBackgroundSampler(app.hasActiveStreams);
+      },
+    });
 
     return actualPort;
   })().catch((err) => {
